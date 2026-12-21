@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <ctime>
 #include <filesystem>
@@ -35,6 +36,16 @@ constexpr int kModifierShift = 4;
 constexpr int kKeyCaptureNone = 0;
 constexpr int kKeyCaptureOpen = 1;
 constexpr int kKeyCaptureStop = 2;
+constexpr int kKeyCaptureSelectArea = 3;
+constexpr int kKeyCaptureCancelArea = 4;
+constexpr int kKeyCaptureAddItem = 5;
+constexpr int kKeyCaptureRemoveItem = 6;
+constexpr int kKeyCaptureStart = 7;
+constexpr int kStepActionNext = 0;
+constexpr int kStepActionRepeat = 1;
+constexpr int kStepActionGoTo = 2;
+constexpr int kStepActionFinish = 3;
+constexpr int kStepActionStop = 4;
 
 struct Slot {
     int x = 0;
@@ -43,9 +54,11 @@ struct Slot {
     std::string baseTypeName;
     std::string uniqueName;
     int itemLevel = 0;
+    int rarity = 0;
 };
 
 struct Goal {
+    std::string description;
     std::string statKey;
     std::string modId;
     float minimumValue0 = 0.0f;
@@ -54,8 +67,14 @@ struct Goal {
 
 struct CraftStep {
     std::string name;
+    std::string currencyName;
     std::string currencyPath;
     int maximumAttempts = 0;
+    bool applyOnce = false;
+    int successAction = kStepActionNext;
+    int successTargetIndex = -1;
+    int failureAction = kStepActionStop;
+    int failureTargetIndex = -1;
     std::vector<Goal> goals;
 };
 
@@ -86,6 +105,7 @@ struct SelectionTemplate {
     int slotX = 0;
     int slotY = 0;
     std::vector<Slot> selectedSlots;
+    std::vector<CraftStep> steps;
 };
 
 bool ReadInteger(const json& value, const char* key, int& result) {
@@ -110,11 +130,76 @@ std::string ReadString(const json& value, const char* key) {
     return value[key].get<std::string>();
 }
 
+bool ReadBoolean(const json& value, const char* key, bool& result) {
+    if (!value.is_object() || !value.contains(key) || !value[key].is_boolean()) {
+        return false;
+    }
+    result = value[key].get<bool>();
+    return true;
+}
+
+CraftStep ReadCraftStep(const json& value, size_t index, bool& unsupportedGoal) {
+    CraftStep step;
+    step.name = ReadString(value, "name");
+    if (step.name.empty()) step.name = "Шаг " + std::to_string(index + 1);
+    step.currencyName = ReadString(value, "currencyName");
+    step.currencyPath = ReadString(value, "currencyPath");
+    ReadInteger(value, value.contains("maximumAttempts") ? "maximumAttempts" : "maxCurrency",
+                step.maximumAttempts);
+    step.maximumAttempts = std::clamp(step.maximumAttempts, 0, kMaximumStageAttempts);
+    ReadBoolean(value, "applyOnce", step.applyOnce);
+    ReadInteger(value, "successAction", step.successAction);
+    ReadInteger(value, "successTargetIndex", step.successTargetIndex);
+    ReadInteger(value, "failureAction", step.failureAction);
+    ReadInteger(value, "failureTargetIndex", step.failureTargetIndex);
+
+    const char* goalArrayKey = value.contains("goals") ? "goals" : "targetMods";
+    if (value.contains(goalArrayKey) && value[goalArrayKey].is_array()) {
+        for (const json& target : value[goalArrayKey]) {
+            Goal goal;
+            goal.description = ReadString(target, "description");
+            goal.statKey = ReadString(target, "key");
+            goal.modId = ReadString(target, "family");
+            if (goal.modId.empty()) goal.modId = ReadString(target, "modId");
+            goal.minimumValue0 = ReadFloat(target, "v0");
+            goal.minimumValue1 = ReadFloat(target, "v1");
+            if (goal.statKey.empty() && goal.modId.empty()) continue;
+            if (ReadFloat(target, "v2") != 0.0f || ReadFloat(target, "v3") != 0.0f) {
+                unsupportedGoal = true;
+                break;
+            }
+            step.goals.push_back(std::move(goal));
+        }
+    }
+    return step;
+}
+
+json CraftStepToJson(const CraftStep& step) {
+    json goals = json::array();
+    for (const Goal& goal : step.goals) {
+        goals.push_back({
+            {"description", goal.description}, {"key", goal.statKey},
+            {"modId", goal.modId}, {"v0", goal.minimumValue0},
+            {"v1", goal.minimumValue1}
+        });
+    }
+    return json{
+        {"name", step.name}, {"currencyName", step.currencyName},
+        {"currencyPath", step.currencyPath},
+        {"maximumAttempts", step.maximumAttempts}, {"applyOnce", step.applyOnce},
+        {"successAction", step.successAction},
+        {"successTargetIndex", step.successTargetIndex},
+        {"failureAction", step.failureAction},
+        {"failureTargetIndex", step.failureTargetIndex},
+        {"goals", std::move(goals)}
+    };
+}
+
 CraftConfigResult LoadCraftChain(const std::filesystem::path& path) {
     CraftConfigResult result;
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        result.error = "Не найден Configs/auto_craft/config.json";
+        result.error = "Не найден файл цепочки крафта.";
         return result;
     }
 
@@ -125,59 +210,36 @@ CraftConfigResult LoadCraftChain(const std::filesystem::path& path) {
         ReadInteger(root, "rerollTimeoutMs", result.chain.rerollTimeoutMs);
         ReadInteger(root, "emergencyStopKey", result.chain.emergencyStopKey);
 
-        if (!root.contains("tabs") || !root["tabs"].is_array()) {
-            result.error = "В конфигурации auto_craft нет списка tabs";
+        const bool editableChain = root.contains("steps") && root["steps"].is_array();
+        const char* listKey = editableChain ? "steps" : "tabs";
+        if (!root.contains(listKey) || !root[listKey].is_array()) {
+            result.error = "В файле цепочки нет списка шагов.";
             return result;
         }
 
-        int tabIndex = 0;
-        for (const json& tab : root["tabs"]) {
-            ++tabIndex;
+        size_t stepIndex = 0;
+        for (const json& value : root[listKey]) {
             if (result.chain.steps.size() >= kMaximumStageCount) {
-                result.error = "Слишком много вкладок в конфигурации auto_craft";
+                result.error = "В цепочке слишком много шагов.";
                 result.chain.steps.clear();
                 return result;
             }
 
-            CraftStep step;
-            step.name = ReadString(tab, "name");
-            if (step.name.empty()) {
-                step.name = "Вкладка " + std::to_string(tabIndex);
-            }
-            step.currencyPath = ReadString(tab, "currencyPath");
-            ReadInteger(tab, "maxCurrency", step.maximumAttempts);
-            step.maximumAttempts = std::clamp(step.maximumAttempts, 0, kMaximumStageAttempts);
-
             bool unsupportedGoal = false;
-            if (tab.contains("targetMods") && tab["targetMods"].is_array()) {
-                for (const json& target : tab["targetMods"]) {
-                    Goal goal;
-                    goal.statKey = ReadString(target, "key");
-                    goal.modId = ReadString(target, "family");
-                    goal.minimumValue0 = ReadFloat(target, "v0");
-                    goal.minimumValue1 = ReadFloat(target, "v1");
-
-                    if (goal.statKey.empty() && goal.modId.empty()) {
-                        continue;
-                    }
-                    if (ReadFloat(target, "v2") != 0.0f || ReadFloat(target, "v3") != 0.0f) {
-                        unsupportedGoal = true;
-                        break;
-                    }
-                    step.goals.push_back(std::move(goal));
-                }
-            }
+            CraftStep step = ReadCraftStep(value, stepIndex++, unsupportedGoal);
 
             if (unsupportedGoal || step.currencyPath.empty() ||
-                step.maximumAttempts <= 0 || step.goals.empty()) {
+                (!step.applyOnce && (step.maximumAttempts <= 0 || step.goals.empty()))) {
                 ++result.chain.skippedSteps;
                 continue;
             }
+            step.successAction = std::clamp(step.successAction, kStepActionNext, kStepActionStop);
+            step.failureAction = std::clamp(step.failureAction, kStepActionNext, kStepActionStop);
             result.chain.steps.push_back(std::move(step));
         }
 
         if (result.chain.steps.empty()) {
-            result.error = "Нет вкладок с валютой, лимитом и целевыми модификаторами";
+            result.error = "В цепочке нет шагов с валютой и условиями либо однократным действием.";
         }
         result.chain.inventoryId = std::clamp(result.chain.inventoryId, 1, 10000);
         result.chain.craftSpeed = std::clamp(result.chain.craftSpeed, 1, 20);
@@ -185,8 +247,24 @@ CraftConfigResult LoadCraftChain(const std::filesystem::path& path) {
         if (result.chain.emergencyStopKey <= 0 || result.chain.emergencyStopKey > 255) {
             result.chain.emergencyStopKey = VK_ESCAPE;
         }
+        for (CraftStep& step : result.chain.steps) {
+            if (step.successTargetIndex < 0 ||
+                step.successTargetIndex >= static_cast<int>(result.chain.steps.size())) {
+                step.successTargetIndex = -1;
+            }
+            if (step.failureTargetIndex < 0 ||
+                step.failureTargetIndex >= static_cast<int>(result.chain.steps.size())) {
+                step.failureTargetIndex = -1;
+            }
+            if ((step.successAction == kStepActionGoTo && step.successTargetIndex < 0) ||
+                (step.failureAction == kStepActionGoTo && step.failureTargetIndex < 0)) {
+                result.chain.steps.clear();
+                result.error = "В переходе цепочки указан несуществующий шаг.";
+                return result;
+            }
+        }
     } catch (const std::exception& exception) {
-        result.error = std::string("Ошибка чтения конфигурации auto_craft: ") + exception.what();
+        result.error = std::string("Ошибка чтения цепочки крафта: ") + exception.what();
     }
     return result;
 }
@@ -235,7 +313,28 @@ const PluginSDK::InventoryItem* FindItemAt(const PluginSDK::Inventory& inventory
 
 Slot MakeSlot(const PluginSDK::InventoryItem& item) {
     return { item.SlotX, item.SlotY, item.Path, item.BaseTypeName,
-             item.UniqueName, item.ItemLevel };
+             item.UniqueName, item.ItemLevel, item.Rarity };
+}
+
+std::string ItemTagFromPath(const std::string& path) {
+    std::string lowerPath = path;
+    std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(),
+        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+    const std::pair<const char*, const char*> tags[] = {
+        {"waystone", "Map"}, {"/maps/", "Map"}, {"/map", "Map"},
+        {"quarterstaff", "Quarterstaff"}, {"quarterstaves", "Quarterstaff"},
+        {"sword", "Sword"}, {"bow", "Bow"}, {"axe", "Axe"}, {"mace", "Mace"},
+        {"staff", "Staff"}, {"staves", "Staff"}, {"wand", "Wand"},
+        {"claw", "Claw"}, {"dagger", "Dagger"}, {"spear", "Spear"},
+        {"shield", "Shield"}, {"bodyarmour", "Body Armour"},
+        {"helmet", "Helmet"}, {"boots", "Boots"}, {"gloves", "Gloves"},
+        {"ring", "Ring"}, {"amulet", "Amulet"}, {"belt", "Belt"},
+        {"flask", "Flask"}, {"jewel", "Jewel"}
+    };
+    for (const auto& [pathPart, label] : tags) {
+        if (lowerPath.find(pathPart) != std::string::npos) return label;
+    }
+    return {};
 }
 
 bool IsCurrencyItem(const PluginSDK::InventoryItem& item) {
@@ -369,6 +468,8 @@ public:
         LoadModWeights();
         const CraftConfigResult loaded = LoadCraftChain(HostCraftConfigPath());
         m_inventoryId = loaded.chain.inventoryId;
+        m_editableChain = LoadEditableCraftChain();
+        m_selectedStep = m_editableChain.steps.empty() ? -1 : 0;
         if (!m_hasStopHotkeySetting && loaded.chain.emergencyStopKey > 0 &&
             loaded.chain.emergencyStopKey <= 255) {
             m_stopHotkeyKey.store(loaded.chain.emergencyStopKey);
@@ -420,7 +521,10 @@ public:
     void DrawUI() override {
         BindImGui();
         RefreshSelectionGrid();
-        if (!m_running.load()) m_activeCraftTargets.clear();
+        if (!m_running.load()) {
+            std::lock_guard<std::mutex> lock(m_targetMutex);
+            m_activeCraftTargets.clear();
+        }
 
         const bool openHotkeyDown = IsHotkeyDown(m_openHotkeyKey, m_openHotkeyModifiers);
         if (openHotkeyDown && !m_openHotkeyWasDown && !m_selectingArea &&
@@ -430,6 +534,41 @@ public:
             OpenCraftWindowForHoveredItem();
         }
         m_openHotkeyWasDown = openHotkeyDown;
+
+        const bool hotkeysEnabled = m_keyCaptureTarget == kKeyCaptureNone &&
+            ctx()->Game.GetState() == PluginSDK::GameState::InGame &&
+            ctx()->Game.IsForeground();
+        const bool selectAreaDown = hotkeysEnabled && IsHotkeyDown(m_selectAreaHotkeyKey, 0);
+        const bool cancelAreaDown = hotkeysEnabled && IsHotkeyDown(m_cancelAreaHotkeyKey, 0);
+        const bool addItemDown = hotkeysEnabled && IsHotkeyDown(m_addItemHotkeyKey, 0);
+        const bool removeItemDown = hotkeysEnabled && IsHotkeyDown(m_removeItemHotkeyKey, 0);
+        const bool startCraftDown = hotkeysEnabled && IsHotkeyDown(m_startHotkeyKey, 0);
+        if (selectAreaDown && !m_selectAreaHotkeyWasDown && !m_running.load()) {
+            m_selectingArea = true;
+            m_draggingArea = false;
+            ctx()->Overlay.SetWantsOverlayInput(true);
+            SetStatus("Перетащите область по инвентарю.");
+        }
+        if (cancelAreaDown && !m_cancelAreaHotkeyWasDown && m_selectingArea) {
+            m_selectingArea = false;
+            m_draggingArea = false;
+            ctx()->Overlay.SetWantsOverlayInput(false);
+            SetStatus("Выбор области отменён.");
+        }
+        if (addItemDown && !m_addItemHotkeyWasDown && !m_running.load()) {
+            AddHoveredItemToSelection();
+        }
+        if (removeItemDown && !m_removeItemHotkeyWasDown && !m_running.load()) {
+            RemoveHoveredItemFromSelection();
+        }
+        if (startCraftDown && !m_startHotkeyWasDown && !m_running.load()) {
+            StartFromCurrentMode();
+        }
+        m_selectAreaHotkeyWasDown = selectAreaDown;
+        m_cancelAreaHotkeyWasDown = cancelAreaDown;
+        m_addItemHotkeyWasDown = addItemDown;
+        m_removeItemHotkeyWasDown = removeItemDown;
+        m_startHotkeyWasDown = startCraftDown;
 
         const bool stopHotkeyDown = IsStopHotkeyDown();
         if (stopHotkeyDown && !m_stopHotkeyWasDown) {
@@ -506,7 +645,12 @@ public:
                 {"openHotkeyKey", m_openHotkeyKey},
                 {"openHotkeyModifiers", m_openHotkeyModifiers},
                 {"stopHotkeyKey", m_stopHotkeyKey.load()},
-                {"stopHotkeyModifiers", m_stopHotkeyModifiers.load()}
+                {"stopHotkeyModifiers", m_stopHotkeyModifiers.load()},
+                {"selectAreaHotkeyKey", m_selectAreaHotkeyKey},
+                {"cancelAreaHotkeyKey", m_cancelAreaHotkeyKey},
+                {"addItemHotkeyKey", m_addItemHotkeyKey},
+                {"removeItemHotkeyKey", m_removeItemHotkeyKey},
+                {"startHotkeyKey", m_startHotkeyKey}
             };
             std::ofstream output(path, std::ios::binary | std::ios::trunc);
             if (output) {
@@ -533,6 +677,72 @@ private:
     std::filesystem::path HostCraftConfigPath() const {
         return DirectoryPath().parent_path().parent_path() /
             L"Configs" / L"auto_craft" / L"config.json";
+    }
+
+    std::filesystem::path CraftChainPath() const {
+        return DirectoryPath() / L"chain.json";
+    }
+
+    CraftConfigResult LoadCurrentCraftChain() const {
+        std::error_code error;
+        if (std::filesystem::exists(CraftChainPath(), error) && !error) {
+            return LoadCraftChain(CraftChainPath());
+        }
+        return LoadCraftChain(HostCraftConfigPath());
+    }
+
+    CraftChain LoadEditableCraftChain() const {
+        std::error_code filesystemError;
+        if (!std::filesystem::exists(CraftChainPath(), filesystemError) || filesystemError) {
+            return LoadCurrentCraftChain().chain;
+        }
+        try {
+            std::ifstream input(CraftChainPath(), std::ios::binary);
+            const json root = json::parse(input);
+            CraftChain chain;
+            ReadInteger(root, "inventoryId", chain.inventoryId);
+            ReadInteger(root, "craftSpeed", chain.craftSpeed);
+            ReadInteger(root, "rerollTimeoutMs", chain.rerollTimeoutMs);
+            ReadInteger(root, "emergencyStopKey", chain.emergencyStopKey);
+            const char* listKey = root.contains("steps") ? "steps" : "tabs";
+            if (root.contains(listKey) && root[listKey].is_array()) {
+                size_t index = 0;
+                for (const json& value : root[listKey]) {
+                    if (chain.steps.size() >= kMaximumStageCount) break;
+                    bool unsupported = false;
+                    chain.steps.push_back(ReadCraftStep(value, index++, unsupported));
+                }
+            }
+            chain.inventoryId = std::clamp(chain.inventoryId, 1, 10000);
+            chain.craftSpeed = std::clamp(chain.craftSpeed, 1, 20);
+            chain.rerollTimeoutMs = std::clamp(chain.rerollTimeoutMs, 100, 10000);
+            return chain;
+        } catch (...) {
+            return {};
+        }
+    }
+
+    bool SaveCurrentCraftChain() {
+        try {
+            json steps = json::array();
+            for (const CraftStep& step : m_editableChain.steps) {
+                steps.push_back(CraftStepToJson(step));
+            }
+            const std::filesystem::path path = CraftChainPath();
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream output(path, std::ios::binary | std::ios::trunc);
+            if (!output) return false;
+            output << json{
+                {"inventoryId", m_editableChain.inventoryId},
+                {"craftSpeed", m_editableChain.craftSpeed},
+                {"rerollTimeoutMs", m_editableChain.rerollTimeoutMs},
+                {"emergencyStopKey", m_editableChain.emergencyStopKey},
+                {"steps", std::move(steps)}
+            }.dump(2);
+            return static_cast<bool>(output);
+        } catch (...) {
+            return false;
+        }
     }
 
     std::filesystem::path TemplatesPath() const {
@@ -572,6 +782,11 @@ private:
             if (settings.contains("stopHotkeyModifiers") && settings["stopHotkeyModifiers"].is_number_integer()) {
                 m_stopHotkeyModifiers.store(settings["stopHotkeyModifiers"].get<int>() & 7);
             }
+            ReadInteger(settings, "selectAreaHotkeyKey", m_selectAreaHotkeyKey);
+            ReadInteger(settings, "cancelAreaHotkeyKey", m_cancelAreaHotkeyKey);
+            ReadInteger(settings, "addItemHotkeyKey", m_addItemHotkeyKey);
+            ReadInteger(settings, "removeItemHotkeyKey", m_removeItemHotkeyKey);
+            ReadInteger(settings, "startHotkeyKey", m_startHotkeyKey);
         } catch (...) {
             SetStatus("Настройки выбора повреждены. Будут использованы значения по умолчанию.");
         }
@@ -592,6 +807,13 @@ private:
                 entry.mode = std::clamp(mode, 0, 1);
                 ReadInteger(value, "slotX", entry.slotX);
                 ReadInteger(value, "slotY", entry.slotY);
+                if (value.contains("steps") && value["steps"].is_array()) {
+                    size_t stepIndex = 0;
+                    for (const json& stepValue : value["steps"]) {
+                        bool unsupported = false;
+                        entry.steps.push_back(ReadCraftStep(stepValue, stepIndex++, unsupported));
+                    }
+                }
                 if (value.contains("selectedSlots") && value["selectedSlots"].is_array()) {
                     for (const json& slotValue : value["selectedSlots"]) {
                         Slot slot;
@@ -601,6 +823,7 @@ private:
                         slot.baseTypeName = ReadString(slotValue, "baseTypeName");
                         slot.uniqueName = ReadString(slotValue, "uniqueName");
                         ReadInteger(slotValue, "itemLevel", slot.itemLevel);
+                        ReadInteger(slotValue, "rarity", slot.rarity);
                         entry.selectedSlots.push_back(std::move(slot));
                     }
                 }
@@ -620,13 +843,17 @@ private:
                     slots.push_back({
                         {"x", slot.x}, {"y", slot.y}, {"path", slot.path},
                         {"baseTypeName", slot.baseTypeName},
-                        {"uniqueName", slot.uniqueName}, {"itemLevel", slot.itemLevel}
+                        {"uniqueName", slot.uniqueName}, {"itemLevel", slot.itemLevel},
+                        {"rarity", slot.rarity}
                     });
                 }
+                json steps = json::array();
+                for (const CraftStep& step : entry.steps) steps.push_back(CraftStepToJson(step));
                 entries.push_back({
                     {"name", entry.name}, {"mode", entry.mode},
                     {"slotX", entry.slotX}, {"slotY", entry.slotY},
-                    {"selectedSlots", std::move(slots)}
+                    {"selectedSlots", std::move(slots)},
+                    {"steps", std::move(steps)}
                 });
             }
             const std::filesystem::path path = TemplatesPath();
@@ -767,6 +994,11 @@ private:
         int stopHotkeyModifiers = m_stopHotkeyModifiers.load();
         DrawHotkeyField("Остановить крафт", stopHotkeyKey,
                          stopHotkeyModifiers, kKeyCaptureStop);
+        DrawSimpleHotkeyField("Выделить область", m_selectAreaHotkeyKey, kKeyCaptureSelectArea);
+        DrawSimpleHotkeyField("Отменить область", m_cancelAreaHotkeyKey, kKeyCaptureCancelArea);
+        DrawSimpleHotkeyField("Добавить предмет в цепочку", m_addItemHotkeyKey, kKeyCaptureAddItem);
+        DrawSimpleHotkeyField("Удалить предмет из цепочки", m_removeItemHotkeyKey, kKeyCaptureRemoveItem);
+        DrawSimpleHotkeyField("Запустить крафт", m_startHotkeyKey, kKeyCaptureStart);
         if (m_keyCaptureTarget != kKeyCaptureNone) {
             ImGui::TextWrapped("Нажмите нужную комбинацию и отпустите клавиши, чтобы сохранить её.");
         }
@@ -803,6 +1035,11 @@ private:
         ImGui::PopID();
     }
 
+    void DrawSimpleHotkeyField(const char* label, int& virtualKey, int captureTarget) {
+        int noModifiers = 0;
+        DrawHotkeyField(label, virtualKey, noModifiers, captureTarget);
+    }
+
     void UpdateHotkeyCapture() {
         if (m_keyCaptureTarget == kKeyCaptureNone) return;
         const auto now = std::chrono::steady_clock::now();
@@ -824,9 +1061,7 @@ private:
                 m_openHotkeyKey = m_capturedHotkeyKey;
                 m_openHotkeyModifiers = m_capturedHotkeyModifiers;
             } else {
-                m_stopHotkeyKey.store(m_capturedHotkeyKey);
-                m_stopHotkeyModifiers.store(m_capturedHotkeyModifiers);
-                m_hasStopHotkeySetting = true;
+                AssignCapturedHotkey(m_capturedHotkeyKey, m_capturedHotkeyModifiers);
             }
             m_openHotkeyWasDown = false;
             m_stopHotkeyWasDown = false;
@@ -835,6 +1070,22 @@ private:
         }
         m_keyCaptureTarget = kKeyCaptureNone;
         m_keyCaptureStarted = false;
+    }
+
+    void AssignCapturedHotkey(int key, int modifiers) {
+        switch (m_keyCaptureTarget) {
+        case kKeyCaptureStop:
+            m_stopHotkeyKey.store(key);
+            m_stopHotkeyModifiers.store(modifiers);
+            m_hasStopHotkeySetting = true;
+            break;
+        case kKeyCaptureSelectArea: m_selectAreaHotkeyKey = key; break;
+        case kKeyCaptureCancelArea: m_cancelAreaHotkeyKey = key; break;
+        case kKeyCaptureAddItem: m_addItemHotkeyKey = key; break;
+        case kKeyCaptureRemoveItem: m_removeItemHotkeyKey = key; break;
+        case kKeyCaptureStart: m_startHotkeyKey = key; break;
+        default: break;
+        }
     }
 
     void DrawTemplatesTab() {
@@ -850,6 +1101,7 @@ private:
             entry.slotX = m_slotX;
             entry.slotY = m_slotY;
             entry.selectedSlots = m_selectedSlots;
+            entry.steps = m_editableChain.steps;
             const auto existing = std::find_if(m_templates.begin(), m_templates.end(),
                 [&entry](const SelectionTemplate& value) { return value.name == entry.name; });
             if (existing == m_templates.end()) m_templates.push_back(std::move(entry));
@@ -880,6 +1132,9 @@ private:
             m_slotX = entry.slotX;
             m_slotY = entry.slotY;
             m_selectedSlots = entry.selectedSlots;
+            m_editableChain.steps = entry.steps;
+            m_selectedStep = entry.steps.empty() ? -1 : 0;
+            SaveCurrentCraftChain();
             SaveSettings();
             SetStatus("Шаблон применён.");
         }
@@ -1032,16 +1287,33 @@ private:
         const ImVec2 display = ImGui::GetIO().DisplaySize;
         ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f),
                                 ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(540.0f, 360.0f), ImGuiCond_Appearing);
+        ImGui::SetNextWindowSize(ImVec2(780.0f, 620.0f), ImGuiCond_Appearing);
         const ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse |
             ImGuiWindowFlags_NoSavedSettings;
         if (ImGui::Begin("AutoCrafter-Chain", &keepOpen, flags)) {
             if (m_craftWindowTargetValid) {
-                ImGui::Text("Цель: %s", m_craftWindowTarget.baseTypeName.c_str());
-                ImGui::Text("Позиция: X %d, Y %d", m_craftWindowTarget.x, m_craftWindowTarget.y);
+                const char* itemName = m_craftWindowTarget.uniqueName.empty()
+                    ? m_craftWindowTarget.baseTypeName.c_str()
+                    : m_craftWindowTarget.uniqueName.c_str();
+                const ImVec4 rarityColor = m_craftWindowTarget.rarity >= 2
+                    ? ImVec4(1.0f, 0.78f, 0.25f, 1.0f)
+                    : (m_craftWindowTarget.rarity == 1
+                        ? ImVec4(0.45f, 0.68f, 1.0f, 1.0f)
+                        : ImVec4(0.92f, 0.94f, 0.98f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, rarityColor);
+                ImGui::TextUnformatted(itemName);
+                ImGui::PopStyleColor();
+                const std::string itemTag = ItemTagFromPath(m_craftWindowTarget.path);
+                if (!itemTag.empty()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("[%s]", itemTag.c_str());
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("X %d, Y %d", m_craftWindowTarget.x, m_craftWindowTarget.y);
             }
-            ImGui::Separator();
-            DrawChainSummary();
+            DrawCraftTemplateBar();
+            ImGui::Spacing();
+            DrawCraftChainEditor();
             ImGui::Spacing();
             if (!m_running.load()) {
                 ImGui::BeginDisabled(!m_craftWindowTargetValid);
@@ -1067,6 +1339,330 @@ private:
         if (!m_craftWindowOpen) {
             m_craftWindowTargetValid = false;
             ctx()->Overlay.SetWantsOverlayInput(false);
+        }
+    }
+
+    void DrawCraftTemplateBar() {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.12f, 0.30f, 0.20f, 0.9f));
+        ImGui::BeginChild("##CraftTemplates", ImVec2(0.0f, 70.0f), true);
+        ImGui::TextUnformatted("Шаблон");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(250.0f);
+        const char* currentName = m_selectedCraftTemplate >= 0 &&
+            m_selectedCraftTemplate < static_cast<int>(m_templates.size())
+                ? m_templates[static_cast<size_t>(m_selectedCraftTemplate)].name.c_str()
+                : "Выберите шаблон";
+        if (ImGui::BeginCombo("##CraftTemplateChoice", currentName)) {
+            for (size_t index = 0; index < m_templates.size(); ++index) {
+                const bool selected = m_selectedCraftTemplate == static_cast<int>(index);
+                if (ImGui::Selectable(m_templates[index].name.c_str(), selected)) {
+                    m_selectedCraftTemplate = static_cast<int>(index);
+                    m_editableChain.steps = m_templates[index].steps;
+                    m_selectedStep = m_editableChain.steps.empty() ? -1 : 0;
+                    SaveCurrentCraftChain();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(180.0f);
+        ImGui::InputText("##CraftTemplateName", m_templateNameBuffer.data(),
+                         m_templateNameBuffer.size());
+        ImGui::SameLine();
+        if (ImGui::Button("+")) SaveCraftTemplate();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(m_selectedCraftTemplate < 0 ||
+                             m_selectedCraftTemplate >= static_cast<int>(m_templates.size()));
+        if (ImGui::Button("Удалить")) {
+            m_templates.erase(m_templates.begin() + m_selectedCraftTemplate);
+            m_selectedCraftTemplate = -1;
+            SaveTemplates();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    void SaveCraftTemplate() {
+        SelectionTemplate entry;
+        entry.name = m_templateNameBuffer.data();
+        if (entry.name.empty()) entry.name = "Шаблон " + std::to_string(m_templates.size() + 1);
+        entry.mode = m_mode;
+        entry.slotX = m_slotX;
+        entry.slotY = m_slotY;
+        entry.selectedSlots = m_selectedSlots;
+        entry.steps = m_editableChain.steps;
+        const auto existing = std::find_if(m_templates.begin(), m_templates.end(),
+            [&entry](const SelectionTemplate& value) { return value.name == entry.name; });
+        if (existing == m_templates.end()) {
+            m_templates.push_back(std::move(entry));
+            m_selectedCraftTemplate = static_cast<int>(m_templates.size() - 1);
+        } else {
+            *existing = std::move(entry);
+            m_selectedCraftTemplate = static_cast<int>(std::distance(m_templates.begin(), existing));
+        }
+        SaveTemplates();
+    }
+
+    bool InputString(const char* label, std::string& value, size_t capacity = 512) {
+        std::vector<char> buffer(capacity, '\0');
+        const size_t length = std::min(value.size(), capacity - 1);
+        std::copy_n(value.data(), length, buffer.data());
+        if (!ImGui::InputText(label, buffer.data(), buffer.size())) return false;
+        value.assign(buffer.data());
+        return true;
+    }
+
+    void DrawCraftChainEditor() {
+        ImGui::RadioButton("Шаги", &m_editorMode, 0);
+        ImGui::SameLine();
+        ImGui::RadioButton("Граф", &m_editorMode, 1);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.32f, 0.12f, 0.14f, 0.85f));
+        ImGui::BeginChild("##CraftChainEditor", ImVec2(0.0f, 360.0f), true);
+        if (m_editorMode == 1) {
+            DrawCraftGraph();
+        } else {
+            DrawCraftSteps();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    void DrawCraftSteps() {
+        ImGui::BeginChild("##CraftStepList", ImVec2(205.0f, 0.0f), true);
+        for (size_t index = 0; index < m_editableChain.steps.size(); ++index) {
+            const std::string label = std::to_string(index + 1) + ". " +
+                m_editableChain.steps[index].name;
+            if (ImGui::Selectable(label.c_str(), m_selectedStep == static_cast<int>(index))) {
+                m_selectedStep = static_cast<int>(index);
+            }
+        }
+        if (ImGui::Button("+ Добавить шаг")) {
+            CraftStep step;
+            step.name = "Шаг " + std::to_string(m_editableChain.steps.size() + 1);
+            step.maximumAttempts = 50;
+            if (!m_editableChain.steps.empty()) {
+                m_editableChain.steps.back().successAction = kStepActionNext;
+            }
+            m_editableChain.steps.push_back(std::move(step));
+            m_selectedStep = static_cast<int>(m_editableChain.steps.size() - 1);
+            SaveCurrentCraftChain();
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(m_selectedStep < 0 ||
+            m_selectedStep >= static_cast<int>(m_editableChain.steps.size()));
+        if (ImGui::Button("Удалить")) {
+            const int deletedStep = m_selectedStep;
+            m_editableChain.steps.erase(m_editableChain.steps.begin() + deletedStep);
+            m_selectedStep = m_editableChain.steps.empty() ? -1 :
+                std::min(m_selectedStep, static_cast<int>(m_editableChain.steps.size() - 1));
+            for (CraftStep& step : m_editableChain.steps) {
+                if (step.successTargetIndex == deletedStep) step.successTargetIndex = -1;
+                else if (step.successTargetIndex > deletedStep) --step.successTargetIndex;
+                if (step.failureTargetIndex == deletedStep) step.failureTargetIndex = -1;
+                else if (step.failureTargetIndex > deletedStep) --step.failureTargetIndex;
+            }
+            SaveCurrentCraftChain();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndChild();
+        ImGui::SameLine();
+        ImGui::BeginChild("##CraftStepFields", ImVec2(0.0f, 0.0f), false);
+        if (m_selectedStep >= 0 && m_selectedStep < static_cast<int>(m_editableChain.steps.size())) {
+            CraftStep& step = m_editableChain.steps[static_cast<size_t>(m_selectedStep)];
+            bool changed = false;
+            changed |= InputString("Название шага", step.name);
+            changed |= ImGui::Checkbox("Применить валюту один раз", &step.applyOnce);
+            const char* selectedCurrency = !step.currencyName.empty()
+                ? step.currencyName.c_str()
+                : (step.currencyPath.empty() ? "Выберите валюту из инвентаря"
+                                             : step.currencyPath.c_str());
+            if (ImGui::BeginCombo("Валюта", selectedCurrency)) {
+                for (const PluginSDK::InventoryItem& item : m_selectionGrid.Items) {
+                    if (!IsCurrencyItem(item)) continue;
+                    const std::string label = item.BaseTypeName.empty()
+                        ? item.Path : item.BaseTypeName;
+                    const bool selected = step.currencyPath == item.Path;
+                    if (ImGui::Selectable(label.c_str(), selected)) {
+                        step.currencyName = label;
+                        step.currencyPath = item.Path;
+                        changed = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SetNextItemWidth(310.0f);
+            changed |= InputString("Название валюты", step.currencyName);
+            ImGui::SetNextItemWidth(310.0f);
+            changed |= InputString("Путь валюты", step.currencyPath);
+            if (!step.applyOnce) {
+                ImGui::SetNextItemWidth(120.0f);
+                changed |= ImGui::InputInt("Лимит попыток", &step.maximumAttempts);
+                step.maximumAttempts = std::clamp(step.maximumAttempts, 1, kMaximumStageAttempts);
+                ImGui::Separator();
+                ImGui::TextUnformatted("Условия модификаторов");
+                for (size_t index = 0; index < step.goals.size(); ++index) {
+                    Goal& goal = step.goals[index];
+                    ImGui::PushID(static_cast<int>(index));
+                    ImGui::Text("Условие %d", static_cast<int>(index + 1));
+                    ImGui::SetNextItemWidth(-1.0f);
+                    changed |= InputString("Описание", goal.description);
+                    ImGui::SetNextItemWidth(205.0f);
+                    changed |= InputString("Mod ID", goal.modId);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(205.0f);
+                    changed |= InputString("Stat key", goal.statKey);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("×")) {
+                        step.goals.erase(step.goals.begin() + static_cast<std::ptrdiff_t>(index));
+                        changed = true;
+                        ImGui::PopID();
+                        break;
+                    }
+                    ImGui::SetNextItemWidth(150.0f);
+                    changed |= ImGui::InputFloat("Минимум v0", &goal.minimumValue0);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(150.0f);
+                    changed |= ImGui::InputFloat("Минимум v1", &goal.minimumValue1);
+                    ImGui::PopID();
+                }
+                if (ImGui::Button("+ Условие")) {
+                    step.goals.emplace_back();
+                    changed = true;
+                }
+            }
+            ImGui::Separator();
+            DrawStepTransition("При успехе", step.successAction, step.successTargetIndex, changed);
+            DrawStepTransition("При провале", step.failureAction, step.failureTargetIndex, changed);
+            if (changed && !SaveCurrentCraftChain()) SetStatus("Не удалось сохранить цепочку.");
+        }
+        ImGui::EndChild();
+    }
+
+    void DrawStepTransition(const char* label, int& action, int& targetIndex, bool& changed) {
+        static const char* actions[] = {"Следующий шаг", "Повторить шаг", "Перейти к шагу", "Завершить", "Остановить"};
+        ImGui::PushID(label);
+        ImGui::TextUnformatted(label);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(150.0f);
+        changed |= ImGui::Combo(label, &action, actions, IM_ARRAYSIZE(actions));
+        if (action == kStepActionGoTo) {
+            if (targetIndex < 0 || targetIndex >= static_cast<int>(m_editableChain.steps.size())) {
+                targetIndex = 0;
+                changed = true;
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(90.0f);
+            int displayedTarget = targetIndex + 1;
+            if (ImGui::InputInt("Номер шага", &displayedTarget)) {
+                targetIndex = std::clamp(displayedTarget - 1, 0,
+                    std::max(0, static_cast<int>(m_editableChain.steps.size()) - 1));
+                changed = true;
+            }
+        }
+        ImGui::PopID();
+    }
+
+    void DrawCraftGraph() {
+        if (ImGui::Button("+ Добавить шаг")) {
+            CraftStep step;
+            step.name = "Шаг " + std::to_string(m_editableChain.steps.size() + 1);
+            step.maximumAttempts = 50;
+            if (!m_editableChain.steps.empty()) {
+                m_editableChain.steps.back().successAction = kStepActionNext;
+            }
+            m_editableChain.steps.push_back(std::move(step));
+            m_selectedStep = static_cast<int>(m_editableChain.steps.size() - 1);
+            SaveCurrentCraftChain();
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(m_selectedStep < 0 ||
+            m_selectedStep >= static_cast<int>(m_editableChain.steps.size()));
+        if (ImGui::Button("Параметры выбранного шага")) m_editorMode = 0;
+        ImGui::EndDisabled();
+        ImGui::Separator();
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const float nodeWidth = 390.0f;
+        const float nodeHeight = 58.0f;
+        const float nodeSpacing = 30.0f;
+        const float graphHeight = std::max(220.0f,
+            static_cast<float>(m_editableChain.steps.size()) * (nodeHeight + nodeSpacing) + 20.0f);
+        ImGui::InvisibleButton("##CraftGraphCanvas", ImVec2(nodeWidth + 150.0f, graphHeight));
+        for (size_t index = 0; index < m_editableChain.steps.size(); ++index) {
+            const CraftStep& step = m_editableChain.steps[index];
+            const float y = origin.y + 12.0f + static_cast<float>(index) * (nodeHeight + nodeSpacing);
+            const ImVec2 min(origin.x + 12.0f, y);
+            const ImVec2 max(min.x + nodeWidth, min.y + nodeHeight);
+            const bool selected = m_selectedStep == static_cast<int>(index);
+            drawList->AddRectFilled(min, max, selected ? IM_COL32(80, 103, 142, 245) : IM_COL32(46, 54, 68, 235), 5.0f);
+            drawList->AddRect(min, max, selected ? IM_COL32(155, 190, 255, 255) : IM_COL32(130, 139, 152, 220), 5.0f, 0, 2.0f);
+            drawList->AddText(ImVec2(min.x + 12.0f, min.y + 8.0f), IM_COL32(245, 245, 245, 255), step.name.c_str());
+            const std::string actionText = step.applyOnce ? "Применить один раз" :
+                (step.goals.empty() ? "Условие не задано" : "Ожидание условий модов");
+            drawList->AddText(ImVec2(min.x + 12.0f, min.y + 31.0f), IM_COL32(190, 196, 205, 255), actionText.c_str());
+            ImGui::SetCursorScreenPos(min);
+            ImGui::InvisibleButton(("##CraftGraphNode" + std::to_string(index)).c_str(), ImVec2(nodeWidth, nodeHeight));
+            if (ImGui::IsItemClicked()) m_selectedStep = static_cast<int>(index);
+        }
+        for (size_t index = 0; index < m_editableChain.steps.size(); ++index) {
+            const CraftStep& step = m_editableChain.steps[index];
+            const float y = origin.y + 12.0f + static_cast<float>(index) * (nodeHeight + nodeSpacing);
+            const float nodeRight = origin.x + 12.0f + nodeWidth;
+            const float routeLane = nodeRight + 45.0f;
+            const int successTarget = step.successAction == kStepActionNext ? static_cast<int>(index) + 1
+                : (step.successAction == kStepActionRepeat ? static_cast<int>(index)
+                : (step.successAction == kStepActionGoTo ? step.successTargetIndex : -1));
+            const int failureTarget = step.failureAction == kStepActionNext ? static_cast<int>(index) + 1
+                : (step.failureAction == kStepActionRepeat ? static_cast<int>(index)
+                : (step.failureAction == kStepActionGoTo ? step.failureTargetIndex : -1));
+            if (successTarget >= 0 && successTarget < static_cast<int>(m_editableChain.steps.size())) {
+                const float startY = y + nodeHeight * 0.35f;
+                const float targetY = origin.y + 12.0f + successTarget * (nodeHeight + nodeSpacing) + nodeHeight * 0.35f;
+                const ImU32 color = IM_COL32(74, 220, 125, 255);
+                drawList->AddLine(ImVec2(nodeRight, startY), ImVec2(routeLane, startY), color, 2.0f);
+                drawList->AddLine(ImVec2(routeLane, startY), ImVec2(routeLane, targetY), color, 2.0f);
+                drawList->AddLine(ImVec2(routeLane, targetY), ImVec2(nodeRight, targetY), color, 2.0f);
+                drawList->AddTriangleFilled(ImVec2(nodeRight, targetY), ImVec2(nodeRight + 8.0f, targetY - 5.0f),
+                                            ImVec2(nodeRight + 8.0f, targetY + 5.0f), color);
+                drawList->AddText(ImVec2(nodeRight + 3.0f, startY - 16.0f), IM_COL32(95, 235, 140, 255), "Успех");
+            } else if (step.successAction == kStepActionFinish ||
+                       step.successAction == kStepActionStop ||
+                       step.successAction == kStepActionNext) {
+                const char* resultLabel = step.successAction == kStepActionStop
+                    ? "Успех → стоп" : "Успех → конец";
+                const float startY = y + nodeHeight * 0.35f;
+                drawList->AddLine(ImVec2(nodeRight, startY), ImVec2(nodeRight + 18.0f, startY),
+                                  IM_COL32(74, 220, 125, 255), 2.0f);
+                drawList->AddText(ImVec2(nodeRight + 22.0f, startY - 8.0f),
+                                  IM_COL32(95, 235, 140, 255), resultLabel);
+            }
+            if (failureTarget >= 0 && failureTarget < static_cast<int>(m_editableChain.steps.size())) {
+                const float startY = y + nodeHeight * 0.75f;
+                const float targetY = origin.y + 12.0f + failureTarget * (nodeHeight + nodeSpacing) + nodeHeight * 0.75f;
+                const float failureLane = routeLane + 24.0f;
+                const ImU32 color = IM_COL32(245, 75, 75, 255);
+                drawList->AddLine(ImVec2(nodeRight, startY), ImVec2(failureLane, startY), color, 2.0f);
+                drawList->AddLine(ImVec2(failureLane, startY), ImVec2(failureLane, targetY), color, 2.0f);
+                drawList->AddLine(ImVec2(failureLane, targetY), ImVec2(nodeRight, targetY), color, 2.0f);
+                drawList->AddTriangleFilled(ImVec2(nodeRight, targetY), ImVec2(nodeRight + 8.0f, targetY - 5.0f),
+                                            ImVec2(nodeRight + 8.0f, targetY + 5.0f), color);
+                drawList->AddText(ImVec2(nodeRight + 3.0f, startY - 16.0f), IM_COL32(255, 110, 110, 255), "Провал");
+            } else if (step.failureAction == kStepActionFinish ||
+                       step.failureAction == kStepActionStop ||
+                       step.failureAction == kStepActionNext) {
+                const char* resultLabel = step.failureAction == kStepActionStop
+                    ? "Провал → стоп" : "Провал → конец";
+                const float startY = y + nodeHeight * 0.75f;
+                drawList->AddLine(ImVec2(nodeRight, startY), ImVec2(nodeRight + 18.0f, startY),
+                                  IM_COL32(245, 75, 75, 255), 2.0f);
+                drawList->AddText(ImVec2(nodeRight + 22.0f, startY - 8.0f),
+                                  IM_COL32(255, 110, 110, 255), resultLabel);
+            }
+        }
+        if (m_selectedStep >= 0 && m_selectedStep < static_cast<int>(m_editableChain.steps.size())) {
+            ImGui::SetCursorScreenPos(ImVec2(origin.x + nodeWidth + 175.0f, origin.y + 4.0f));
+            ImGui::TextWrapped("Выбран шаг %d. Настройте переходы через параметры шага. Красная стрелка задаёт действие при провале.", m_selectedStep + 1);
         }
     }
 
@@ -1099,6 +1695,52 @@ private:
             }
         }
         return nullptr;
+    }
+
+    void AddHoveredItemToSelection() {
+        const PluginSDK::InventoryItem* item = FindItemAtCursor();
+        if (!item) {
+            SetStatus("Наведите курсор на предмет в инвентаре.");
+            return;
+        }
+        const Slot slot = MakeSlot(*item);
+        const auto duplicate = std::find_if(m_selectedSlots.begin(), m_selectedSlots.end(),
+            [&slot](const Slot& selected) {
+                return selected.x == slot.x && selected.y == slot.y &&
+                    selected.path == slot.path && selected.itemLevel == slot.itemLevel;
+            });
+        if (duplicate != m_selectedSlots.end()) {
+            SetStatus("Предмет уже добавлен в группу.");
+            return;
+        }
+        if (m_selectedSlots.size() >= kMaximumTargets) {
+            SetStatus("Достигнут лимит в 60 предметов.");
+            return;
+        }
+        m_mode = 1;
+        m_selectedSlots.push_back(slot);
+        SaveSettings();
+        SetStatus("Предмет добавлен в группу.");
+    }
+
+    void RemoveHoveredItemFromSelection() {
+        const PluginSDK::InventoryItem* item = FindItemAtCursor();
+        if (!item) {
+            SetStatus("Наведите курсор на предмет из группы.");
+            return;
+        }
+        const auto selected = std::find_if(m_selectedSlots.begin(), m_selectedSlots.end(),
+            [item](const Slot& slot) {
+                return slot.x == item->SlotX && slot.y == item->SlotY &&
+                    slot.path == item->Path && slot.itemLevel == item->ItemLevel;
+            });
+        if (selected == m_selectedSlots.end()) {
+            SetStatus("Предмета нет в группе.");
+            return;
+        }
+        m_selectedSlots.erase(selected);
+        SaveSettings();
+        SetStatus("Предмет удалён из группы.");
     }
 
     void OpenCraftWindowForHoveredItem() {
@@ -1134,11 +1776,22 @@ private:
         if (!m_selectionGrid.Grid.Valid) return;
         const float cell = m_selectionGrid.Grid.CellSize;
         if (cell <= 0.0f) return;
+        std::vector<Slot> activeTargets;
+        std::vector<Slot> completedTargets;
+        Slot currentTarget;
+        bool hasCurrentTarget = false;
+        {
+            std::lock_guard<std::mutex> lock(m_targetMutex);
+            activeTargets = m_activeCraftTargets;
+            completedTargets = m_completedTargets;
+            currentTarget = m_currentCraftTarget;
+            hasCurrentTarget = m_hasCurrentCraftTarget;
+        }
         for (const PluginSDK::InventoryItem& item : m_selectionGrid.Items) {
             if (IsCurrencyItem(item)) continue;
             bool selected = false;
             if (m_running.load()) {
-                for (const Slot& slot : m_activeCraftTargets) {
+                for (const Slot& slot : activeTargets) {
                     selected = selected || ItemMatchesSlot(item, slot);
                 }
             } else if (m_mode == 0) {
@@ -1155,7 +1808,10 @@ private:
             }
             const bool overlayTarget = m_craftWindowTargetValid &&
                 ItemMatchesSlot(item, m_craftWindowTarget);
-            if (!selected && !overlayTarget) continue;
+            const bool completed = std::any_of(completedTargets.begin(), completedTargets.end(),
+                [this, &item](const Slot& slot) { return ItemMatchesSlot(item, slot); });
+            const bool current = hasCurrentTarget && ItemMatchesSlot(item, currentTarget);
+            if (!selected && !overlayTarget && !completed && !current) continue;
 
             ImVec2 topLeft;
             ImVec2 bottomRight;
@@ -1169,9 +1825,13 @@ private:
                 bottomRight = ImVec2(topLeft.x + std::max(item.Width, 1) * cell,
                                      topLeft.y + std::max(item.Height, 1) * cell);
             }
-            const ImU32 color = overlayTarget
-                ? IM_COL32(255, 206, 64, 255) : IM_COL32(65, 181, 255, 255);
-            drawList->AddRectFilled(topLeft, bottomRight, IM_COL32(50, 155, 255, 24));
+            const ImU32 color = completed ? IM_COL32(70, 225, 115, 255)
+                : (current || overlayTarget ? IM_COL32(255, 206, 64, 255)
+                                            : IM_COL32(65, 181, 255, 255));
+            const ImU32 fill = completed ? IM_COL32(60, 210, 105, 30)
+                : (current || overlayTarget ? IM_COL32(255, 195, 50, 28)
+                                            : IM_COL32(50, 155, 255, 24));
+            drawList->AddRectFilled(topLeft, bottomRight, fill);
             drawList->AddRect(topLeft, bottomRight, IM_COL32(10, 17, 27, 230), 0.0f, 0, 5.0f);
             drawList->AddRect(topLeft, bottomRight, color, 0.0f, 0, 2.5f);
         }
@@ -1195,7 +1855,7 @@ private:
     void DrawChainSummary() {
         const auto now = std::chrono::steady_clock::now();
         if (now - m_lastChainPreview >= 1s) {
-            m_chainPreview = LoadCraftChain(HostCraftConfigPath());
+            m_chainPreview = LoadCurrentCraftChain();
             m_lastChainPreview = now;
         }
         const CraftConfigResult& loaded = m_chainPreview;
@@ -1249,6 +1909,7 @@ private:
         m_selectingArea = false;
         ctx()->Overlay.SetWantsOverlayInput(false);
         m_selectedSlots.clear();
+        m_mode = 1;
 
         const float cell = m_selectionGrid.Grid.CellSize;
         if (!m_selectionGrid.Grid.Valid || cell <= 0.0f) {
@@ -1311,10 +1972,16 @@ private:
     void StartWithTargets(std::vector<Slot> targets) {
         if (m_running.load()) return;
         if (m_worker.joinable()) m_worker.join();
-        CraftConfigResult loaded = LoadCraftChain(HostCraftConfigPath());
+        CraftConfigResult loaded = LoadCurrentCraftChain();
         if (!loaded.error.empty()) {
             SetStatus(loaded.error);
             RecordHistory(loaded.error);
+            return;
+        }
+        if (loaded.chain.skippedSteps > 0) {
+            const std::string message = "В цепочке есть пустые или неподдерживаемые шаги. Исправьте их в редакторе.";
+            SetStatus(message);
+            RecordHistory(message);
             return;
         }
         m_inventoryId = loaded.chain.inventoryId;
@@ -1325,7 +1992,12 @@ private:
         ctx()->Overlay.SetWantsOverlayInput(false);
 
         m_cancelRequested.store(false);
-        m_activeCraftTargets = targets;
+        {
+            std::lock_guard<std::mutex> lock(m_targetMutex);
+            m_activeCraftTargets = targets;
+            m_completedTargets.clear();
+            m_hasCurrentCraftTarget = false;
+        }
         m_running.store(true);
         RecordHistory("Запущен крафт для " + std::to_string(targets.size()) + " предметов.");
         m_worker = std::thread([this, targets = std::move(targets),
@@ -1555,27 +2227,40 @@ private:
                 SetStatus("Предмет " + std::to_string(processedTargets + 1) + "/" +
                           std::to_string(targets.size()) + ": проверяю цель.");
 
-                for (const CraftStep& step : chain.steps) {
+                {
+                    std::lock_guard<std::mutex> lock(m_targetMutex);
+                    m_currentCraftTarget = targetSlot;
+                    m_hasCurrentCraftTarget = true;
+                }
+                int stepIndex = 0;
+                int transitionCount = 0;
+                const int transitionLimit = std::max(1000,
+                    static_cast<int>(chain.steps.size()) * kMaximumStageAttempts);
+                bool targetFinished = false;
+                bool targetSucceeded = true;
+                while (stepIndex >= 0 && stepIndex < static_cast<int>(chain.steps.size()) &&
+                       !targetFinished && stopReason.empty()) {
+                    if (++transitionCount > transitionLimit) {
+                        stopReason = "Достигнут лимит переходов графа. Проверьте циклические связи.";
+                        break;
+                    }
+                    const CraftStep& step = chain.steps[static_cast<size_t>(stepIndex)];
                     int attempts = 0;
                     bool matched = false;
-                    while (attempts < step.maximumAttempts) {
-                        if (IsStoppedOrUnsafe(gameWindow, stopReason)) {
-                            break;
-                        }
+                    const int attemptLimit = step.applyOnce ? 1 : step.maximumAttempts;
+                    while (attempts < attemptLimit) {
+                        if (IsStoppedOrUnsafe(gameWindow, stopReason)) break;
 
                         PluginSDK::InventorySnapshot current;
                         if (!WaitForInventory(current, chain.inventoryId, 0,
                                               chain.rerollTimeoutMs, false,
-                                              gameWindow, stopReason)) {
-                            break;
-                        }
-                        const PluginSDK::InventoryItem* target =
-                            FindTarget(current.Value, targetSlot);
+                                              gameWindow, stopReason)) break;
+                        const PluginSDK::InventoryItem* target = FindTarget(current.Value, targetSlot);
                         if (!target || IsCurrencyItem(*target)) {
                             stopReason = "Целевой предмет больше не найден в выбранной позиции.";
                             break;
                         }
-                        if (HasAllGoals(ctx()->Inventory, target->Address, step.goals)) {
+                        if (!step.applyOnce && HasAllGoals(ctx()->Inventory, target->Address, step.goals)) {
                             matched = true;
                             break;
                         }
@@ -1586,60 +2271,60 @@ private:
                             stopReason = "В инвентаре нет валюты для шага «" + step.name + "».";
                             break;
                         }
-
-                        const int currencyCountBefore =
-                            CountCurrency(current.Value, step.currencyPath);
+                        const int currencyCountBefore = CountCurrency(current.Value, step.currencyPath);
                         const uint64_t previousStamp = current.ScanStamp;
                         if (!ClickCurrencyOnTarget(gameWindow, current.Value,
-                                                   *currency, *target, stopReason)) {
-                            break;
-                        }
+                                                   *currency, *target, stopReason)) break;
                         ++attempts;
                         if (!WaitForDelay(gameWindow,
-                                std::chrono::milliseconds(1000 / chain.craftSpeed), stopReason)) {
-                            break;
-                        }
+                                std::chrono::milliseconds(1000 / chain.craftSpeed), stopReason)) break;
 
                         PluginSDK::InventorySnapshot after;
                         if (!WaitForInventory(after, chain.inventoryId, previousStamp,
                                               chain.rerollTimeoutMs, true,
-                                              gameWindow, stopReason)) {
-                            break;
-                        }
-                        const int currencyCountAfter =
-                            CountCurrency(after.Value, step.currencyPath);
+                                              gameWindow, stopReason)) break;
+                        const int currencyCountAfter = CountCurrency(after.Value, step.currencyPath);
                         if (currencyCountAfter >= currencyCountBefore) {
                             stopReason = "Счётчик валюты не изменился. Крафт остановлен для проверки.";
                             break;
                         }
-
-                        const PluginSDK::InventoryItem* updatedTarget =
-                            FindTarget(after.Value, targetSlot);
+                        const PluginSDK::InventoryItem* updatedTarget = FindTarget(after.Value, targetSlot);
                         if (!updatedTarget) {
                             stopReason = "Целевой предмет исчез из выбранной позиции.";
                             break;
                         }
-                        if (HasAllGoals(ctx()->Inventory, updatedTarget->Address, step.goals)) {
-                            matched = true;
-                            break;
-                        }
+                        matched = step.applyOnce || HasAllGoals(
+                            ctx()->Inventory, updatedTarget->Address, step.goals);
+                        if (matched) break;
                     }
 
-                    if (!stopReason.empty()) {
-                        break;
+                    if (!stopReason.empty()) break;
+                    const int action = matched ? step.successAction : step.failureAction;
+                    const int explicitTarget = matched ? step.successTargetIndex : step.failureTargetIndex;
+                    targetSucceeded = matched;
+                    SetStatus(matched ? "Шаг пройден: " + step.name
+                                      : "Условие не выполнено: " + step.name);
+                    if (action == kStepActionStop) {
+                        if (matched) targetFinished = true;
+                        else stopReason = "Остановка на ветке провала шага «" + step.name + "».";
+                    } else if (action == kStepActionFinish) {
+                        targetFinished = true;
+                    } else if (action == kStepActionGoTo) {
+                        stepIndex = explicitTarget;
+                    } else if (action == kStepActionRepeat) {
+                        // Repeat is bounded by the graph transition limit above.
+                    } else {
+                        ++stepIndex;
                     }
-                    if (!matched) {
-                        stopReason = "Условие шага «" + step.name +
-                            "» не достигнуто за заданный лимит.";
-                        break;
-                    }
-                    SetStatus("Шаг завершён: " + step.name);
                 }
 
-                if (!stopReason.empty()) {
-                    break;
-                }
+                if (!stopReason.empty()) break;
                 ++processedTargets;
+                {
+                    std::lock_guard<std::mutex> lock(m_targetMutex);
+                    if (targetSucceeded) m_completedTargets.push_back(targetSlot);
+                    m_hasCurrentCraftTarget = false;
+                }
             }
 
             if (hasOriginalCursor && GetForegroundWindow() == gameWindow &&
@@ -1673,11 +2358,21 @@ private:
     int m_slotY = 0;
     int m_openHotkeyKey = 0;
     int m_openHotkeyModifiers = kModifierControl | kModifierAlt;
+    int m_selectAreaHotkeyKey = VK_F6;
+    int m_cancelAreaHotkeyKey = VK_F7;
+    int m_addItemHotkeyKey = VK_F8;
+    int m_removeItemHotkeyKey = VK_F9;
+    int m_startHotkeyKey = VK_F10;
     std::atomic<int> m_stopHotkeyKey{ VK_ESCAPE };
     std::atomic<int> m_stopHotkeyModifiers{ 0 };
     bool m_hasStopHotkeySetting = false;
     bool m_openHotkeyWasDown = false;
     bool m_stopHotkeyWasDown = false;
+    bool m_selectAreaHotkeyWasDown = false;
+    bool m_cancelAreaHotkeyWasDown = false;
+    bool m_addItemHotkeyWasDown = false;
+    bool m_removeItemHotkeyWasDown = false;
+    bool m_startHotkeyWasDown = false;
     bool m_selectingArea = false;
     bool m_draggingArea = false;
     bool m_craftWindowOpen = false;
@@ -1688,6 +2383,10 @@ private:
     PluginSDK::Inventory m_selectionGrid;
     std::vector<Slot> m_selectedSlots;
     std::vector<Slot> m_activeCraftTargets;
+    mutable std::mutex m_targetMutex;
+    std::vector<Slot> m_completedTargets;
+    Slot m_currentCraftTarget;
+    bool m_hasCurrentCraftTarget = false;
     std::vector<SelectionTemplate> m_templates;
     int m_selectedTemplate = -1;
     std::array<char, 128> m_templateNameBuffer{};
@@ -1700,6 +2399,10 @@ private:
     int m_capturedHotkeyModifiers = 0;
     std::chrono::steady_clock::time_point m_captureLastInput{};
     CraftConfigResult m_chainPreview;
+    CraftChain m_editableChain;
+    int m_selectedStep = -1;
+    int m_editorMode = 0;
+    int m_selectedCraftTemplate = -1;
     std::chrono::steady_clock::time_point m_lastSelectionScan{};
     std::chrono::steady_clock::time_point m_lastChainPreview{};
 
