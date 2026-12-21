@@ -4,12 +4,17 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -24,6 +29,12 @@ constexpr int kPlayerInventoryId = 1;
 constexpr int kMaximumStageAttempts = 500;
 constexpr int kMaximumStageCount = 32;
 constexpr int kMaximumTargets = 60;
+constexpr int kModifierControl = 1;
+constexpr int kModifierAlt = 2;
+constexpr int kModifierShift = 4;
+constexpr int kKeyCaptureNone = 0;
+constexpr int kKeyCaptureOpen = 1;
+constexpr int kKeyCaptureStop = 2;
 
 struct Slot {
     int x = 0;
@@ -60,6 +71,21 @@ struct CraftChain {
 struct CraftConfigResult {
     CraftChain chain;
     std::string error;
+};
+
+struct ModWeight {
+    std::string name;
+    std::string id;
+    int weight = 0;
+    int minimumItemLevel = 1;
+};
+
+struct SelectionTemplate {
+    std::string name;
+    int mode = 0;
+    int slotX = 0;
+    int slotY = 0;
+    std::vector<Slot> selectedSlots;
 };
 
 bool ReadInteger(const json& value, const char* key, int& result) {
@@ -221,6 +247,90 @@ bool Intersects(float leftA, float topA, float rightA, float bottomA,
     return leftA < rightB && rightA > leftB && topA < bottomB && bottomA > topB;
 }
 
+bool IsKeyDown(int virtualKey) {
+    return virtualKey > 0 && (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+}
+
+bool IsModifierKey(int virtualKey) {
+    return virtualKey == VK_CONTROL || virtualKey == VK_LCONTROL ||
+        virtualKey == VK_RCONTROL || virtualKey == VK_MENU ||
+        virtualKey == VK_LMENU || virtualKey == VK_RMENU ||
+        virtualKey == VK_SHIFT || virtualKey == VK_LSHIFT ||
+        virtualKey == VK_RSHIFT;
+}
+
+int CurrentModifierMask() {
+    int modifiers = 0;
+    if (IsKeyDown(VK_CONTROL)) modifiers |= kModifierControl;
+    if (IsKeyDown(VK_MENU)) modifiers |= kModifierAlt;
+    if (IsKeyDown(VK_SHIFT)) modifiers |= kModifierShift;
+    return modifiers;
+}
+
+bool IsHotkeyDown(int virtualKey, int modifiers) {
+    if (virtualKey != 0 && !IsKeyDown(virtualKey)) {
+        return false;
+    }
+    if ((modifiers & kModifierControl) && !IsKeyDown(VK_CONTROL)) return false;
+    if ((modifiers & kModifierAlt) && !IsKeyDown(VK_MENU)) return false;
+    if ((modifiers & kModifierShift) && !IsKeyDown(VK_SHIFT)) return false;
+    return virtualKey != 0 || modifiers != 0;
+}
+
+int FindPressedNonModifierKey() {
+    for (int virtualKey = 8; virtualKey <= 254; ++virtualKey) {
+        if (virtualKey == VK_LWIN || virtualKey == VK_RWIN ||
+            IsModifierKey(virtualKey)) {
+            continue;
+        }
+        if (IsKeyDown(virtualKey)) {
+            return virtualKey;
+        }
+    }
+    return 0;
+}
+
+bool IsAnyKeyboardKeyDown() {
+    return CurrentModifierMask() != 0 || FindPressedNonModifierKey() != 0;
+}
+
+std::string VirtualKeyName(int virtualKey) {
+    if (virtualKey == 0) return "нет";
+    if (virtualKey >= 'A' && virtualKey <= 'Z') {
+        return std::string(1, static_cast<char>(virtualKey));
+    }
+    if (virtualKey >= '0' && virtualKey <= '9') {
+        return std::string(1, static_cast<char>(virtualKey));
+    }
+    if (virtualKey >= VK_F1 && virtualKey <= VK_F24) {
+        return "F" + std::to_string(virtualKey - VK_F1 + 1);
+    }
+    switch (virtualKey) {
+    case VK_ESCAPE: return "Esc";
+    case VK_SPACE: return "Space";
+    case VK_TAB: return "Tab";
+    case VK_RETURN: return "Enter";
+    case VK_BACK: return "Backspace";
+    case VK_DELETE: return "Delete";
+    case VK_HOME: return "Home";
+    case VK_END: return "End";
+    case VK_PRIOR: return "Page Up";
+    case VK_NEXT: return "Page Down";
+    default: return "VK " + std::to_string(virtualKey);
+    }
+}
+
+std::string HotkeyName(int virtualKey, int modifiers) {
+    std::string label;
+    if (modifiers & kModifierControl) label += "Ctrl + ";
+    if (modifiers & kModifierAlt) label += "Alt + ";
+    if (modifiers & kModifierShift) label += "Shift + ";
+    if (virtualKey != 0) label += VirtualKeyName(virtualKey);
+    else if (!label.empty()) label.resize(label.size() - 3);
+    else label = "не задано";
+    return label;
+}
+
 bool ClickAt(HWND gameWindow, float clientX, float clientY,
              DWORD buttonDown, DWORD buttonUp) {
     if (!gameWindow || !IsWindow(gameWindow) ||
@@ -255,8 +365,15 @@ public:
     void OnEnable(bool) override {
         BindImGui();
         LoadSettings();
+        LoadTemplates();
+        LoadModWeights();
         const CraftConfigResult loaded = LoadCraftChain(HostCraftConfigPath());
         m_inventoryId = loaded.chain.inventoryId;
+        if (!m_hasStopHotkeySetting && loaded.chain.emergencyStopKey > 0 &&
+            loaded.chain.emergencyStopKey <= 255) {
+            m_stopHotkeyKey.store(loaded.chain.emergencyStopKey);
+            m_stopHotkeyModifiers.store(0);
+        }
         SetStatus("Выберите один предмет по ячейке или задайте область группы.");
     }
 
@@ -267,80 +384,69 @@ public:
         }
         m_running.store(false);
         m_selectingArea = false;
+        m_craftWindowOpen = false;
         ctx()->Overlay.SetWantsOverlayInput(false);
         SaveSettings();
     }
 
     void DrawSettings() override {
         BindImGui();
-        ImGui::TextWrapped(
-            "Цепочка берётся из Configs/auto_craft/config.json. Вкладки с целевыми модификаторами выполняются по порядку.");
-        ImGui::TextWrapped(
-            "Каждый targetMods считается обязательным. Учитываются stat key / mod id и v0 / v1. rules, matchType и tier-поля этой версии SDK не интерпретируются.");
-        ImGui::Separator();
+        UpdateHotkeyCapture();
+        if (!ImGui::BeginTabBar("##AutoCrafterChainTabs")) return;
 
-        const int previousMode = m_mode;
-        ImGui::RadioButton("Один предмет по позиции", &m_mode, 0);
-        ImGui::SameLine();
-        ImGui::RadioButton("Группа по области", &m_mode, 1);
-        bool settingsChanged = m_mode != previousMode;
-
-        if (m_mode == 0) {
-            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.0f);
-            settingsChanged |= ImGui::InputInt("X ячейки", &m_slotX);
-            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.0f);
-            settingsChanged |= ImGui::InputInt("Y ячейки", &m_slotY);
-            m_slotX = std::max(0, m_slotX);
-            m_slotY = std::max(0, m_slotY);
-        } else if (ImGui::Button(m_selectingArea ? "Выбор области активен" : "Выбрать область в игре")) {
-            if (!m_running.load()) {
-                m_selectingArea = true;
-                m_draggingArea = false;
-                ctx()->Overlay.SetWantsOverlayInput(true);
-                SetStatus("Вернитесь в игру и выделите предметы прямоугольником.");
-            }
+        if (ImGui::BeginTabItem("Как пользоваться")) {
+            DrawHelpTab();
+            ImGui::EndTabItem();
         }
-
-        ImGui::Text("Выбрано предметов: %d", static_cast<int>(m_selectedSlots.size()));
-        if (m_mode == 1 && ImGui::Button("Очистить группу")) {
-            m_selectedSlots.clear();
-            SaveSettings();
+        if (ImGui::BeginTabItem("Настройки")) {
+            DrawSettingsTab();
+            ImGui::EndTabItem();
         }
-
-        if (!m_running.load()) {
-            if (ImGui::Button("Запустить цепочку")) {
-                StartFromCurrentMode();
-            }
-        } else if (ImGui::Button("Остановить")) {
-            m_cancelRequested.store(true);
-            SetStatus("Остановка после текущего действия.");
+        if (ImGui::BeginTabItem("Шаблоны")) {
+            DrawTemplatesTab();
+            ImGui::EndTabItem();
         }
-
-        ImGui::Separator();
-        if (settingsChanged) {
-            SaveSettings();
+        if (ImGui::BeginTabItem("История")) {
+            DrawHistoryTab();
+            ImGui::EndTabItem();
         }
-        const std::string status = GetStatus();
-        ImGui::TextWrapped("%s", status.c_str());
-        DrawChainSummary();
+        if (ImGui::BeginTabItem("Шансы модов")) {
+            DrawModWeightsTab();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
     }
 
     void DrawUI() override {
         BindImGui();
-        if (!m_selectingArea || m_running.load()) {
-            ctx()->Overlay.SetWantsOverlayInput(false);
-            return;
-        }
-
-        ctx()->Overlay.SetWantsOverlayInput(true);
-        if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
-            m_selectingArea = false;
-            m_draggingArea = false;
-            ctx()->Overlay.SetWantsOverlayInput(false);
-            SetStatus("Выбор области отменён.");
-            return;
-        }
         RefreshSelectionGrid();
+        if (!m_running.load()) m_activeCraftTargets.clear();
+
+        const bool openHotkeyDown = IsHotkeyDown(m_openHotkeyKey, m_openHotkeyModifiers);
+        if (openHotkeyDown && !m_openHotkeyWasDown && !m_selectingArea &&
+            !m_running.load() && m_keyCaptureTarget == kKeyCaptureNone &&
+            ctx()->Game.GetState() == PluginSDK::GameState::InGame &&
+            ctx()->Game.IsForeground()) {
+            OpenCraftWindowForHoveredItem();
+        }
+        m_openHotkeyWasDown = openHotkeyDown;
+
+        const bool stopHotkeyDown = IsStopHotkeyDown();
+        if (stopHotkeyDown && !m_stopHotkeyWasDown) {
+            if (m_selectingArea) {
+                m_selectingArea = false;
+                m_draggingArea = false;
+                SetStatus("Выбор области отменён.");
+            } else if (m_craftWindowOpen && !m_running.load()) {
+                m_craftWindowOpen = false;
+                m_craftWindowTargetValid = false;
+            }
+        }
+        m_stopHotkeyWasDown = stopHotkeyDown;
+
+        const bool wantsInput = m_selectingArea || m_craftWindowOpen;
+        ctx()->Overlay.SetWantsOverlayInput(wantsInput);
+        if (!wantsInput && !HasSelectionToOutline()) return;
 
         ImGuiIO& io = ImGui::GetIO();
         ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
@@ -354,32 +460,39 @@ public:
         ImGui::InvisibleButton("##AutoCrafterChainCanvas", io.DisplaySize);
 
         ImDrawList* drawList = ImGui::GetWindowDrawList();
+        DrawSelectionOutlines(drawList);
         const ImVec2 mouse = io.MousePos;
-        const char* instruction = m_selectionGrid.Grid.Valid
-            ? "Перетащите рамку по сетке инвентаря. Отпустите кнопку мыши для подтверждения. Escape отменяет выбор."
-            : "Откройте инвентарь персонажа. Escape отменяет выбор.";
-        drawList->AddText(ImVec2(24.0f, 24.0f), IM_COL32(255, 255, 255, 255), instruction);
+        if (m_selectingArea && !m_running.load()) {
+            const char* instruction = m_selectionGrid.Grid.Valid
+                ? "Перетащите рамку по сетке инвентаря. Отпустите кнопку мыши для подтверждения."
+                : "Откройте инвентарь персонажа для выбора области.";
+            drawList->AddText(ImVec2(24.0f, 24.0f), IM_COL32(255, 255, 255, 255), instruction);
 
-        if (m_selectionGrid.Grid.Valid && ImGui::IsItemHovered() &&
-            ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            m_areaStart = mouse;
-            m_areaEnd = mouse;
-            m_draggingArea = true;
-        }
-        if (m_draggingArea && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            m_areaEnd = mouse;
-        }
-        if (m_draggingArea) {
-            drawList->AddRectFilled(m_areaStart, m_areaEnd, IM_COL32(60, 170, 255, 45));
-            drawList->AddRect(m_areaStart, m_areaEnd, IM_COL32(90, 190, 255, 255), 0.0f, 0, 2.0f);
-        }
-        if (m_draggingArea && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-            m_areaEnd = mouse;
-            FinishAreaSelection();
+            if (m_selectionGrid.Grid.Valid && ImGui::IsItemHovered() &&
+                ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                m_areaStart = mouse;
+                m_areaEnd = mouse;
+                m_draggingArea = true;
+            }
+            if (m_draggingArea && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                m_areaEnd = mouse;
+            }
+            if (m_draggingArea) {
+                drawList->AddRectFilled(m_areaStart, m_areaEnd, IM_COL32(60, 170, 255, 45));
+                drawList->AddRect(m_areaStart, m_areaEnd, IM_COL32(90, 190, 255, 255), 0.0f, 0, 2.0f);
+            }
+            if (m_draggingArea && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                m_areaEnd = mouse;
+                FinishAreaSelection();
+            }
         }
 
         ImGui::End();
         ImGui::PopStyleVar();
+
+        if (m_craftWindowOpen) {
+            DrawCraftWindow();
+        }
     }
 
     void SaveSettings() override {
@@ -389,7 +502,11 @@ public:
             const json settings{
                 {"mode", m_mode},
                 {"slotX", m_slotX},
-                {"slotY", m_slotY}
+                {"slotY", m_slotY},
+                {"openHotkeyKey", m_openHotkeyKey},
+                {"openHotkeyModifiers", m_openHotkeyModifiers},
+                {"stopHotkeyKey", m_stopHotkeyKey.load()},
+                {"stopHotkeyModifiers", m_stopHotkeyModifiers.load()}
             };
             std::ofstream output(path, std::ios::binary | std::ios::trunc);
             if (output) {
@@ -400,7 +517,7 @@ public:
         }
     }
 
-    bool WantsOverlay() const override { return m_selectingArea; }
+    bool WantsOverlay() const override { return true; }
 
 private:
     void BindImGui() const {
@@ -416,6 +533,14 @@ private:
     std::filesystem::path HostCraftConfigPath() const {
         return DirectoryPath().parent_path().parent_path() /
             L"Configs" / L"auto_craft" / L"config.json";
+    }
+
+    std::filesystem::path TemplatesPath() const {
+        return DirectoryPath() / L"templates.json";
+    }
+
+    std::filesystem::path ModWeightsPath() const {
+        return DirectoryPath() / L"mod_weights.json";
     }
 
     void LoadSettings() {
@@ -434,9 +559,637 @@ private:
             if (settings.contains("slotY") && settings["slotY"].is_number_integer()) {
                 m_slotY = std::max(0, settings["slotY"].get<int>());
             }
+            if (settings.contains("openHotkeyKey") && settings["openHotkeyKey"].is_number_integer()) {
+                m_openHotkeyKey = std::clamp(settings["openHotkeyKey"].get<int>(), 0, 255);
+            }
+            if (settings.contains("openHotkeyModifiers") && settings["openHotkeyModifiers"].is_number_integer()) {
+                m_openHotkeyModifiers = settings["openHotkeyModifiers"].get<int>() & 7;
+            }
+            if (settings.contains("stopHotkeyKey") && settings["stopHotkeyKey"].is_number_integer()) {
+                m_stopHotkeyKey.store(std::clamp(settings["stopHotkeyKey"].get<int>(), 0, 255));
+                m_hasStopHotkeySetting = true;
+            }
+            if (settings.contains("stopHotkeyModifiers") && settings["stopHotkeyModifiers"].is_number_integer()) {
+                m_stopHotkeyModifiers.store(settings["stopHotkeyModifiers"].get<int>() & 7);
+            }
         } catch (...) {
             SetStatus("Настройки выбора повреждены. Будут использованы значения по умолчанию.");
         }
+    }
+
+    void LoadTemplates() {
+        try {
+            std::ifstream input(TemplatesPath(), std::ios::binary);
+            if (!input) return;
+            const json root = json::parse(input);
+            if (!root.contains("templates") || !root["templates"].is_array()) return;
+            for (const json& value : root["templates"]) {
+                if (!value.is_object()) continue;
+                SelectionTemplate entry;
+                entry.name = ReadString(value, "name");
+                int mode = 0;
+                ReadInteger(value, "mode", mode);
+                entry.mode = std::clamp(mode, 0, 1);
+                ReadInteger(value, "slotX", entry.slotX);
+                ReadInteger(value, "slotY", entry.slotY);
+                if (value.contains("selectedSlots") && value["selectedSlots"].is_array()) {
+                    for (const json& slotValue : value["selectedSlots"]) {
+                        Slot slot;
+                        ReadInteger(slotValue, "x", slot.x);
+                        ReadInteger(slotValue, "y", slot.y);
+                        slot.path = ReadString(slotValue, "path");
+                        slot.baseTypeName = ReadString(slotValue, "baseTypeName");
+                        slot.uniqueName = ReadString(slotValue, "uniqueName");
+                        ReadInteger(slotValue, "itemLevel", slot.itemLevel);
+                        entry.selectedSlots.push_back(std::move(slot));
+                    }
+                }
+                if (!entry.name.empty()) m_templates.push_back(std::move(entry));
+            }
+        } catch (...) {
+            SetStatus("Файл шаблонов повреждён. Можно создать новые шаблоны.");
+        }
+    }
+
+    void SaveTemplates() {
+        try {
+            json entries = json::array();
+            for (const SelectionTemplate& entry : m_templates) {
+                json slots = json::array();
+                for (const Slot& slot : entry.selectedSlots) {
+                    slots.push_back({
+                        {"x", slot.x}, {"y", slot.y}, {"path", slot.path},
+                        {"baseTypeName", slot.baseTypeName},
+                        {"uniqueName", slot.uniqueName}, {"itemLevel", slot.itemLevel}
+                    });
+                }
+                entries.push_back({
+                    {"name", entry.name}, {"mode", entry.mode},
+                    {"slotX", entry.slotX}, {"slotY", entry.slotY},
+                    {"selectedSlots", std::move(slots)}
+                });
+            }
+            const std::filesystem::path path = TemplatesPath();
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream output(path, std::ios::binary | std::ios::trunc);
+            if (output) output << json{{"templates", std::move(entries)}}.dump(2);
+        } catch (...) {
+            SetStatus("Не удалось сохранить шаблоны.");
+        }
+    }
+
+    void LoadModWeights() {
+        try {
+            std::ifstream input(ModWeightsPath(), std::ios::binary);
+            if (!input) return;
+            const json root = json::parse(input);
+            const std::string selectedType = ReadString(root, "selectedType");
+            CopyToBuffer(m_weightTypeBuffer, selectedType);
+            ReadInteger(root, "itemLevel", m_weightItemLevel);
+            m_weightItemLevel = std::clamp(m_weightItemLevel, 0, 100);
+            if (!root.contains("types") || !root["types"].is_object()) return;
+            for (auto it = root["types"].begin(); it != root["types"].end(); ++it) {
+                if (!it.value().is_array()) continue;
+                auto& rows = m_modWeights[it.key()];
+                for (const json& value : it.value()) {
+                    ModWeight row;
+                    row.name = ReadString(value, "name");
+                    row.id = ReadString(value, "id");
+                    ReadInteger(value, "weight", row.weight);
+                    ReadInteger(value, "minimumItemLevel", row.minimumItemLevel);
+                    row.weight = std::max(row.weight, 0);
+                    row.minimumItemLevel = std::clamp(row.minimumItemLevel, 1, 100);
+                    rows.push_back(std::move(row));
+                }
+            }
+        } catch (...) {
+            SetStatus("Файл весов модов повреждён. Его можно пересоздать через вкладку весов.");
+        }
+    }
+
+    void SaveModWeights() {
+        try {
+            json types = json::object();
+            for (const auto& [typeName, rows] : m_modWeights) {
+                json values = json::array();
+                for (const ModWeight& row : rows) {
+                    values.push_back({
+                        {"name", row.name}, {"id", row.id}, {"weight", row.weight},
+                        {"minimumItemLevel", row.minimumItemLevel}
+                    });
+                }
+                types[typeName] = std::move(values);
+            }
+            const std::filesystem::path path = ModWeightsPath();
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream output(path, std::ios::binary | std::ios::trunc);
+            if (output) {
+                output << json{
+                    {"selectedType", std::string(m_weightTypeBuffer.data())},
+                    {"itemLevel", m_weightItemLevel},
+                    {"types", std::move(types)}
+                }.dump(2);
+            }
+        } catch (...) {
+            SetStatus("Не удалось сохранить веса модов.");
+        }
+    }
+
+    template <size_t Size>
+    void CopyToBuffer(std::array<char, Size>& buffer, const std::string& value) {
+        const size_t copyLength = std::min(value.size(), Size - 1);
+        std::copy_n(value.data(), copyLength, buffer.data());
+        buffer[copyLength] = '\0';
+    }
+
+    void DrawHelpTab() {
+        ImGui::Columns(2, "##AutoCrafterHelpColumns", false);
+        ImGui::Text("Запуск крафта");
+        ImGui::Separator();
+        ImGui::BulletText("Включите плагин и откройте инвентарь персонажа.");
+        ImGui::BulletText("Для одного предмета задайте координаты ячейки или наведите на предмет и нажмите %s.",
+                          HotkeyName(m_openHotkeyKey, m_openHotkeyModifiers).c_str());
+        ImGui::BulletText("Для группы выберите режим области и выделите предметы рамкой в игре.");
+        ImGui::BulletText("Проверьте цепочку и запустите её. Остановка доступна по %s.",
+                          HotkeyName(m_stopHotkeyKey.load(), m_stopHotkeyModifiers.load()).c_str());
+        ImGui::TextWrapped("Вкладки цепочки и условия берутся из Configs/auto_craft/config.json.");
+        ImGui::NextColumn();
+        ImGui::Text("Условия крафта");
+        ImGui::Separator();
+        ImGui::TextWrapped("Каждый целевой модификатор в текущем шаге обязателен. Сопоставляются stat key или mod id, а также минимальные значения v0 и v1.");
+        ImGui::Spacing();
+        ImGui::Text("Во время крафта");
+        ImGui::Separator();
+        ImGui::BulletText("Оставьте инвентарь открытым и не перемещайте окно игры.");
+        ImGui::BulletText("Валюта должна лежать в указанном в конфигурации инвентаре.");
+        ImGui::BulletText("Если крафт прерван после выбора валюты, верните её на место вручную.");
+        ImGui::Columns(1);
+    }
+
+    void DrawSettingsTab() {
+        ImGui::Text("Выбор предметов");
+        ImGui::Separator();
+        const int previousMode = m_mode;
+        ImGui::RadioButton("Один предмет по позиции", &m_mode, 0);
+        ImGui::SameLine();
+        ImGui::RadioButton("Группа по области", &m_mode, 1);
+        bool settingsChanged = previousMode != m_mode;
+
+        if (m_mode == 0) {
+            ImGui::SetNextItemWidth(100.0f);
+            settingsChanged |= ImGui::InputInt("X ячейки", &m_slotX);
+            ImGui::SetNextItemWidth(100.0f);
+            settingsChanged |= ImGui::InputInt("Y ячейки", &m_slotY);
+            m_slotX = std::max(0, m_slotX);
+            m_slotY = std::max(0, m_slotY);
+        } else {
+            ImGui::Text("Выбрано предметов: %d", static_cast<int>(m_selectedSlots.size()));
+            if (!m_running.load() && ImGui::Button(m_selectingArea
+                    ? "Выбор области включён" : "Выбрать область в игре")) {
+                m_selectingArea = true;
+                m_draggingArea = false;
+                ctx()->Overlay.SetWantsOverlayInput(true);
+                SetStatus("Вернитесь в игру и выделите предметы прямоугольником.");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Очистить группу")) {
+                m_selectedSlots.clear();
+                SaveSettings();
+            }
+        }
+
+        ImGui::Spacing();
+        ImGui::Text("Горячие клавиши");
+        ImGui::Separator();
+        DrawHotkeyField("Открыть окно крафта", m_openHotkeyKey,
+                         m_openHotkeyModifiers, kKeyCaptureOpen);
+        int stopHotkeyKey = m_stopHotkeyKey.load();
+        int stopHotkeyModifiers = m_stopHotkeyModifiers.load();
+        DrawHotkeyField("Остановить крафт", stopHotkeyKey,
+                         stopHotkeyModifiers, kKeyCaptureStop);
+        if (m_keyCaptureTarget != kKeyCaptureNone) {
+            ImGui::TextWrapped("Нажмите нужную комбинацию и отпустите клавиши, чтобы сохранить её.");
+        }
+
+        ImGui::Spacing();
+        if (!m_running.load()) {
+            if (ImGui::Button("Запустить цепочку")) StartFromCurrentMode();
+        } else if (ImGui::Button("Остановить сейчас")) {
+            m_cancelRequested.store(true);
+            SetStatus("Остановка запрошена. Текущая операция будет прервана.");
+        }
+        const std::string status = GetStatus();
+        ImGui::TextWrapped("%s", status.c_str());
+        DrawChainSummary();
+        if (settingsChanged) SaveSettings();
+    }
+
+    void DrawHotkeyField(const char* label, int& virtualKey, int& modifiers,
+                         int captureTarget) {
+        ImGui::PushID(captureTarget);
+        ImGui::TextUnformatted(label);
+        ImGui::SameLine(230.0f);
+        const std::string buttonLabel =
+            "Назначить: " + HotkeyName(virtualKey, modifiers);
+        ImGui::BeginDisabled(m_running.load());
+        if (ImGui::Button(buttonLabel.c_str())) {
+            m_keyCaptureTarget = captureTarget;
+            m_keyCaptureStarted = false;
+            m_capturedHotkeyKey = 0;
+            m_capturedHotkeyModifiers = 0;
+            m_captureLastInput = std::chrono::steady_clock::now();
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+    }
+
+    void UpdateHotkeyCapture() {
+        if (m_keyCaptureTarget == kKeyCaptureNone) return;
+        const auto now = std::chrono::steady_clock::now();
+        const int currentModifiers = CurrentModifierMask();
+        const int currentKey = FindPressedNonModifierKey();
+        if (currentModifiers != 0 || currentKey != 0) {
+            m_keyCaptureStarted = true;
+            m_capturedHotkeyModifiers |= currentModifiers;
+            if (m_capturedHotkeyKey == 0 && currentKey != 0) {
+                m_capturedHotkeyKey = currentKey;
+            }
+            m_captureLastInput = now;
+            return;
+        }
+        if (!m_keyCaptureStarted || now - m_captureLastInput < 300ms) return;
+
+        if (m_capturedHotkeyKey != 0 || m_capturedHotkeyModifiers != 0) {
+            if (m_keyCaptureTarget == kKeyCaptureOpen) {
+                m_openHotkeyKey = m_capturedHotkeyKey;
+                m_openHotkeyModifiers = m_capturedHotkeyModifiers;
+            } else {
+                m_stopHotkeyKey.store(m_capturedHotkeyKey);
+                m_stopHotkeyModifiers.store(m_capturedHotkeyModifiers);
+                m_hasStopHotkeySetting = true;
+            }
+            m_openHotkeyWasDown = false;
+            m_stopHotkeyWasDown = false;
+            SaveSettings();
+            SetStatus("Горячая клавиша сохранена.");
+        }
+        m_keyCaptureTarget = kKeyCaptureNone;
+        m_keyCaptureStarted = false;
+    }
+
+    void DrawTemplatesTab() {
+        ImGui::TextWrapped("Шаблон сохраняет способ выбора и выбранную позицию или группу предметов.");
+        ImGui::SetNextItemWidth(260.0f);
+        ImGui::InputText("Название", m_templateNameBuffer.data(), m_templateNameBuffer.size());
+        ImGui::SameLine();
+        if (ImGui::Button("Сохранить текущий выбор")) {
+            SelectionTemplate entry;
+            entry.name = m_templateNameBuffer.data();
+            if (entry.name.empty()) entry.name = "Шаблон " + std::to_string(m_templates.size() + 1);
+            entry.mode = m_mode;
+            entry.slotX = m_slotX;
+            entry.slotY = m_slotY;
+            entry.selectedSlots = m_selectedSlots;
+            const auto existing = std::find_if(m_templates.begin(), m_templates.end(),
+                [&entry](const SelectionTemplate& value) { return value.name == entry.name; });
+            if (existing == m_templates.end()) m_templates.push_back(std::move(entry));
+            else *existing = std::move(entry);
+            SaveTemplates();
+        }
+
+        ImGui::Separator();
+        if (m_templates.empty()) {
+            ImGui::TextDisabled("Сохранённых шаблонов пока нет.");
+            return;
+        }
+        ImGui::BeginChild("##AutoCrafterTemplateList", ImVec2(0.0f, 180.0f), true);
+        for (size_t index = 0; index < m_templates.size(); ++index) {
+            ImGui::PushID(static_cast<int>(index));
+            if (ImGui::Selectable(m_templates[index].name.c_str(),
+                                  m_selectedTemplate == static_cast<int>(index))) {
+                m_selectedTemplate = static_cast<int>(index);
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+        ImGui::BeginDisabled(m_selectedTemplate < 0 ||
+                             m_selectedTemplate >= static_cast<int>(m_templates.size()));
+        if (ImGui::Button("Применить шаблон")) {
+            const SelectionTemplate& entry = m_templates[static_cast<size_t>(m_selectedTemplate)];
+            m_mode = entry.mode;
+            m_slotX = entry.slotX;
+            m_slotY = entry.slotY;
+            m_selectedSlots = entry.selectedSlots;
+            SaveSettings();
+            SetStatus("Шаблон применён.");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Удалить шаблон")) {
+            m_templates.erase(m_templates.begin() + m_selectedTemplate);
+            m_selectedTemplate = -1;
+            SaveTemplates();
+        }
+        ImGui::EndDisabled();
+    }
+
+    void DrawHistoryTab() {
+        std::lock_guard<std::mutex> lock(m_historyMutex);
+        if (m_history.empty()) {
+            ImGui::TextWrapped("Крафтов пока не было. Запуски и их результат появятся здесь.");
+            return;
+        }
+        ImGui::BeginChild("##AutoCrafterHistory", ImVec2(0.0f, 0.0f), true);
+        for (auto it = m_history.rbegin(); it != m_history.rend(); ++it) {
+            ImGui::BulletText("%s", it->c_str());
+        }
+        ImGui::EndChild();
+    }
+
+    void DrawModWeightsTab() {
+        ImGui::TextWrapped("Задайте веса по базовому типу предмета. Для конкретного предмета укажите его уровень, чтобы исключить моды с более высоким минимальным уровнем.");
+        ImGui::SetNextItemWidth(300.0f);
+        if (ImGui::InputText("Тип предмета", m_weightTypeBuffer.data(), m_weightTypeBuffer.size())) {
+            SaveModWeights();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Взять тип выбранного предмета")) {
+            const PluginSDK::InventoryItem* item = CurrentSelectedItem();
+            if (item && !item->BaseTypeName.empty()) {
+                CopyToBuffer(m_weightTypeBuffer, item->BaseTypeName);
+                m_weightItemLevel = std::clamp(item->ItemLevel, 0, 100);
+                SaveModWeights();
+            } else {
+                SetStatus("Не удалось определить тип. Откройте инвентарь или выберите предмет.");
+            }
+        }
+        ImGui::SetNextItemWidth(120.0f);
+        if (ImGui::InputInt("Уровень предмета", &m_weightItemLevel, 1, 5)) {
+            m_weightItemLevel = std::clamp(m_weightItemLevel, 0, 100);
+            SaveModWeights();
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("0 отключает фильтр по уровню");
+
+        const std::string typeName = m_weightTypeBuffer.data();
+        if (typeName.empty()) {
+            ImGui::TextDisabled("Введите тип предмета или возьмите его из текущего выбора.");
+            return;
+        }
+        std::vector<ModWeight>& rows = m_modWeights[typeName];
+        if (ImGui::Button("Добавить модификатор")) {
+            rows.push_back({"Новый мод", "", 0, 1});
+            SaveModWeights();
+        }
+
+        const auto eligibleWeightTotal = [&]() {
+            long long total = 0;
+            for (const ModWeight& row : rows) {
+                const bool levelEligible = m_weightItemLevel == 0 ||
+                    row.minimumItemLevel <= m_weightItemLevel;
+                if (levelEligible) total += std::max(row.weight, 0);
+            }
+            return total;
+        };
+        long long totalWeight = eligibleWeightTotal();
+        ImGui::SameLine();
+        ImGui::Text("Сумма подходящих весов: %lld", totalWeight);
+        if (!ImGui::BeginTable("##AutoCrafterModWeights", 6,
+                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                ImGuiTableFlags_SizingStretchProp)) {
+            return;
+        }
+        ImGui::TableSetupColumn("Модификатор");
+        ImGui::TableSetupColumn("ID мода");
+        ImGui::TableSetupColumn("Мин. ilvl", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+        ImGui::TableSetupColumn("Вес", ImGuiTableColumnFlags_WidthFixed, 100.0f);
+        ImGui::TableSetupColumn("Доля", ImGuiTableColumnFlags_WidthFixed, 100.0f);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 36.0f);
+        ImGui::TableHeadersRow();
+        int removeIndex = -1;
+        for (size_t index = 0; index < rows.size(); ++index) {
+            ModWeight& row = rows[index];
+            ImGui::PushID(static_cast<int>(index));
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            std::array<char, 160> nameBuffer{};
+            CopyToBuffer(nameBuffer, row.name);
+            if (ImGui::InputText("##ModName", nameBuffer.data(), nameBuffer.size())) {
+                row.name = nameBuffer.data();
+                SaveModWeights();
+            }
+            ImGui::TableSetColumnIndex(1);
+            std::array<char, 160> idBuffer{};
+            CopyToBuffer(idBuffer, row.id);
+            if (ImGui::InputText("##ModId", idBuffer.data(), idBuffer.size())) {
+                row.id = idBuffer.data();
+                SaveModWeights();
+            }
+            ImGui::TableSetColumnIndex(2);
+            if (ImGui::InputInt("##MinimumItemLevel", &row.minimumItemLevel, 1, 5)) {
+                row.minimumItemLevel = std::clamp(row.minimumItemLevel, 1, 100);
+                SaveModWeights();
+                totalWeight = eligibleWeightTotal();
+            }
+            ImGui::TableSetColumnIndex(3);
+            if (ImGui::InputInt("##ModWeight", &row.weight, 1, 100)) {
+                row.weight = std::max(row.weight, 0);
+                SaveModWeights();
+                totalWeight = eligibleWeightTotal();
+            }
+            ImGui::TableSetColumnIndex(4);
+            const bool levelEligible = m_weightItemLevel == 0 ||
+                row.minimumItemLevel <= m_weightItemLevel;
+            const double chance = totalWeight > 0 && levelEligible
+                ? static_cast<double>(row.weight) * 100.0 / totalWeight : 0.0;
+            if (!levelEligible) ImGui::TextDisabled("ilvl недоступен");
+            else if (totalWeight > 0) ImGui::Text("%.2f%%", chance);
+            else ImGui::TextDisabled("—");
+            ImGui::TableSetColumnIndex(5);
+            if (ImGui::SmallButton("×")) removeIndex = static_cast<int>(index);
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+        if (removeIndex >= 0 && removeIndex < static_cast<int>(rows.size())) {
+            rows.erase(rows.begin() + removeIndex);
+            SaveModWeights();
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("Доли рассчитаны среди внесённых строк. Для фактического игрового шанса нужны все моды, доступные для этого типа и уровня предмета.");
+    }
+
+    const PluginSDK::InventoryItem* CurrentSelectedItem() const {
+        const PluginSDK::InventoryItem* item = nullptr;
+        if (m_mode == 0) {
+            item = FindItemAt(m_selectionGrid, m_slotX, m_slotY);
+        } else if (!m_selectedSlots.empty()) {
+            item = FindTarget(m_selectionGrid, m_selectedSlots.front());
+        }
+        return item;
+    }
+
+    void DrawCraftWindow() {
+        bool keepOpen = m_craftWindowOpen;
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f),
+                                ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(540.0f, 360.0f), ImGuiCond_Appearing);
+        const ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse |
+            ImGuiWindowFlags_NoSavedSettings;
+        if (ImGui::Begin("AutoCrafter-Chain", &keepOpen, flags)) {
+            if (m_craftWindowTargetValid) {
+                ImGui::Text("Цель: %s", m_craftWindowTarget.baseTypeName.c_str());
+                ImGui::Text("Позиция: X %d, Y %d", m_craftWindowTarget.x, m_craftWindowTarget.y);
+            }
+            ImGui::Separator();
+            DrawChainSummary();
+            ImGui::Spacing();
+            if (!m_running.load()) {
+                ImGui::BeginDisabled(!m_craftWindowTargetValid);
+                if (ImGui::Button("Запустить крафт", ImVec2(180.0f, 0.0f))) {
+                    StartWithTargets({m_craftWindowTarget});
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button("Закрыть")) keepOpen = false;
+            } else {
+                ImGui::TextWrapped("Крафт выполняется. Нажмите %s для остановки.",
+                    HotkeyName(m_stopHotkeyKey.load(), m_stopHotkeyModifiers.load()).c_str());
+                if (ImGui::Button("Остановить сейчас", ImVec2(180.0f, 0.0f))) {
+                    m_cancelRequested.store(true);
+                    SetStatus("Остановка запрошена.");
+                }
+            }
+            const std::string status = GetStatus();
+            ImGui::TextWrapped("%s", status.c_str());
+        }
+        ImGui::End();
+        m_craftWindowOpen = keepOpen;
+        if (!m_craftWindowOpen) {
+            m_craftWindowTargetValid = false;
+            ctx()->Overlay.SetWantsOverlayInput(false);
+        }
+    }
+
+    const PluginSDK::InventoryItem* FindItemAtCursor() const {
+        if (!m_selectionGrid.Grid.Valid) return nullptr;
+        const ImVec2 cursor = ImGui::GetIO().MousePos;
+        for (const PluginSDK::InventoryItem& item : m_selectionGrid.Items) {
+            if (IsCurrencyItem(item)) continue;
+            float left = 0.0f;
+            float top = 0.0f;
+            float right = 0.0f;
+            float bottom = 0.0f;
+            if (item.ScreenValid && item.ScreenW > 0.0f && item.ScreenH > 0.0f) {
+                left = item.ScreenX;
+                top = item.ScreenY;
+                right = left + item.ScreenW;
+                bottom = top + item.ScreenH;
+            } else if (m_selectionGrid.Grid.Valid && m_selectionGrid.Grid.CellSize > 0.0f) {
+                const float cell = m_selectionGrid.Grid.CellSize;
+                left = m_selectionGrid.Grid.GridScreenX + item.SlotX * cell;
+                top = m_selectionGrid.Grid.GridScreenY + item.SlotY * cell;
+                right = left + std::max(item.Width, 1) * cell;
+                bottom = top + std::max(item.Height, 1) * cell;
+            } else {
+                continue;
+            }
+            if (cursor.x >= left && cursor.x < right &&
+                cursor.y >= top && cursor.y < bottom) {
+                return &item;
+            }
+        }
+        return nullptr;
+    }
+
+    void OpenCraftWindowForHoveredItem() {
+        const PluginSDK::InventoryItem* item = FindItemAtCursor();
+        if (!item) {
+            SetStatus("Наведите курсор на предмет в инвентаре и повторите горячую клавишу.");
+            return;
+        }
+        m_craftWindowTarget = MakeSlot(*item);
+        m_craftWindowTargetValid = true;
+        m_craftWindowOpen = true;
+        ctx()->Overlay.SetWantsOverlayInput(true);
+    }
+
+    bool HasSelectionToOutline() const {
+        return m_running.load() || m_mode == 0 ||
+            !m_selectedSlots.empty() || m_craftWindowTargetValid;
+    }
+
+    bool ItemMatchesSlot(const PluginSDK::InventoryItem& item, const Slot& slot) const {
+        if (slot.path.empty()) {
+            return slot.x >= item.SlotX &&
+                slot.x < item.SlotX + std::max(item.Width, 1) &&
+                slot.y >= item.SlotY &&
+                slot.y < item.SlotY + std::max(item.Height, 1);
+        }
+        return item.SlotX == slot.x && item.SlotY == slot.y &&
+            item.Path == slot.path && item.BaseTypeName == slot.baseTypeName &&
+            item.UniqueName == slot.uniqueName && item.ItemLevel == slot.itemLevel;
+    }
+
+    void DrawSelectionOutlines(ImDrawList* drawList) const {
+        if (!m_selectionGrid.Grid.Valid) return;
+        const float cell = m_selectionGrid.Grid.CellSize;
+        if (cell <= 0.0f) return;
+        for (const PluginSDK::InventoryItem& item : m_selectionGrid.Items) {
+            if (IsCurrencyItem(item)) continue;
+            bool selected = false;
+            if (m_running.load()) {
+                for (const Slot& slot : m_activeCraftTargets) {
+                    selected = selected || ItemMatchesSlot(item, slot);
+                }
+            } else if (m_mode == 0) {
+                const bool coversX = m_slotX >= item.SlotX &&
+                    m_slotX < item.SlotX + std::max(item.Width, 1);
+                const bool coversY = m_slotY >= item.SlotY &&
+                    m_slotY < item.SlotY + std::max(item.Height, 1);
+                selected = coversX && coversY;
+            }
+            if (!m_running.load() && m_mode == 1) {
+                for (const Slot& slot : m_selectedSlots) {
+                    selected = selected || ItemMatchesSlot(item, slot);
+                }
+            }
+            const bool overlayTarget = m_craftWindowTargetValid &&
+                ItemMatchesSlot(item, m_craftWindowTarget);
+            if (!selected && !overlayTarget) continue;
+
+            ImVec2 topLeft;
+            ImVec2 bottomRight;
+            if (item.ScreenValid && item.ScreenW > 0.0f && item.ScreenH > 0.0f) {
+                topLeft = ImVec2(item.ScreenX, item.ScreenY);
+                bottomRight = ImVec2(item.ScreenX + item.ScreenW,
+                                     item.ScreenY + item.ScreenH);
+            } else {
+                topLeft = ImVec2(m_selectionGrid.Grid.GridScreenX + item.SlotX * cell,
+                                 m_selectionGrid.Grid.GridScreenY + item.SlotY * cell);
+                bottomRight = ImVec2(topLeft.x + std::max(item.Width, 1) * cell,
+                                     topLeft.y + std::max(item.Height, 1) * cell);
+            }
+            const ImU32 color = overlayTarget
+                ? IM_COL32(255, 206, 64, 255) : IM_COL32(65, 181, 255, 255);
+            drawList->AddRectFilled(topLeft, bottomRight, IM_COL32(50, 155, 255, 24));
+            drawList->AddRect(topLeft, bottomRight, IM_COL32(10, 17, 27, 230), 0.0f, 0, 5.0f);
+            drawList->AddRect(topLeft, bottomRight, color, 0.0f, 0, 2.5f);
+        }
+    }
+
+    bool IsStopHotkeyDown() const {
+        return IsHotkeyDown(m_stopHotkeyKey.load(), m_stopHotkeyModifiers.load());
+    }
+
+    void RecordHistory(const std::string& message) {
+        const std::time_t now = std::time(nullptr);
+        std::tm localTime{};
+        localtime_s(&localTime, &now);
+        std::ostringstream entry;
+        entry << std::put_time(&localTime, "%H:%M:%S") << " — " << message;
+        std::lock_guard<std::mutex> lock(m_historyMutex);
+        m_history.push_back(entry.str());
+        if (m_history.size() > 50) m_history.erase(m_history.begin());
     }
 
     void DrawChainSummary() {
@@ -485,7 +1238,7 @@ private:
         const PluginSDK::InventorySnapshot snapshot = ctx()->Inventory.ReadSnapshot(m_inventoryId);
         if (!snapshot.Supported || !snapshot.Ready ||
             snapshot.AreaChangeCounter != areaChangeCounter) {
-            m_selectionGrid.Grid.Valid = false;
+            m_selectionGrid = {};
             return;
         }
         m_selectionGrid = snapshot.Value;
@@ -542,15 +1295,6 @@ private:
         if (m_running.load()) {
             return;
         }
-        if (m_worker.joinable()) {
-            m_worker.join();
-        }
-        CraftConfigResult loaded = LoadCraftChain(HostCraftConfigPath());
-        if (!loaded.error.empty()) {
-            SetStatus(loaded.error);
-            return;
-        }
-        m_inventoryId = loaded.chain.inventoryId;
         std::vector<Slot> targets;
         if (m_mode == 0) {
             targets.push_back({ m_slotX, m_slotY });
@@ -561,13 +1305,29 @@ private:
                 return;
             }
         }
+        StartWithTargets(std::move(targets));
+    }
+
+    void StartWithTargets(std::vector<Slot> targets) {
+        if (m_running.load()) return;
+        if (m_worker.joinable()) m_worker.join();
+        CraftConfigResult loaded = LoadCraftChain(HostCraftConfigPath());
+        if (!loaded.error.empty()) {
+            SetStatus(loaded.error);
+            RecordHistory(loaded.error);
+            return;
+        }
+        m_inventoryId = loaded.chain.inventoryId;
         m_selectingArea = false;
         m_draggingArea = false;
+        m_craftWindowOpen = false;
+        m_craftWindowTargetValid = false;
         ctx()->Overlay.SetWantsOverlayInput(false);
 
         m_cancelRequested.store(false);
-        m_emergencyStopKey.store(loaded.chain.emergencyStopKey);
+        m_activeCraftTargets = targets;
         m_running.store(true);
+        RecordHistory("Запущен крафт для " + std::to_string(targets.size()) + " предметов.");
         m_worker = std::thread([this, targets = std::move(targets),
                                 chain = std::move(loaded.chain)]() mutable {
             RunCraftChain(std::move(targets), std::move(chain));
@@ -589,8 +1349,8 @@ private:
             reason = "Остановлено пользователем.";
             return true;
         }
-        if (GetAsyncKeyState(m_emergencyStopKey.load()) & 0x8000) {
-            reason = "Остановлено аварийной клавишей.";
+        if (IsStopHotkeyDown()) {
+            reason = "Остановлено горячей клавишей.";
             return true;
         }
         if (ctx()->Game.IsHostAutomationActive()) {
@@ -611,8 +1371,9 @@ private:
     bool WaitForGameForeground(HWND gameWindow, std::string& reason) const {
         const auto deadline = std::chrono::steady_clock::now() + 20s;
         while (std::chrono::steady_clock::now() < deadline) {
-            if (m_cancelRequested.load()) {
-                reason = "Остановлено пользователем.";
+            if (m_cancelRequested.load() || IsStopHotkeyDown()) {
+                reason = m_cancelRequested.load()
+                    ? "Остановлено пользователем." : "Остановлено горячей клавишей.";
                 return false;
             }
             if (!ctx()->Game.IsHostAutomationActive() &&
@@ -629,16 +1390,12 @@ private:
 
     bool WaitForInventory(PluginSDK::InventorySnapshot& inventory, int inventoryId,
                           uint64_t previousStamp,
-                          int timeoutMs, bool requireNewStamp, std::string& reason) const {
+                          int timeoutMs, bool requireNewStamp, HWND gameWindow,
+                          std::string& reason) const {
         const auto deadline = std::chrono::steady_clock::now() +
             std::chrono::milliseconds(timeoutMs);
         while (std::chrono::steady_clock::now() < deadline) {
-            if (m_cancelRequested.load()) {
-                reason = "Остановлено пользователем.";
-                return false;
-            }
-            if (ctx()->Game.IsHostAutomationActive()) {
-                reason = "Остановлено: POEFixer уже управляет вводом.";
+            if (IsStoppedOrUnsafe(gameWindow, reason)) {
                 return false;
             }
             ctx()->Inventory.Scan(inventoryId);
@@ -657,6 +1414,16 @@ private:
         }
         reason = "Инвентарь не обновился. Проверьте открытый инвентарь и повторите.";
         return false;
+    }
+
+    bool WaitForDelay(HWND gameWindow, std::chrono::milliseconds duration,
+                      std::string& reason) const {
+        const auto deadline = std::chrono::steady_clock::now() + duration;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (IsStoppedOrUnsafe(gameWindow, reason)) return false;
+            std::this_thread::sleep_for(10ms);
+        }
+        return !IsStoppedOrUnsafe(gameWindow, reason);
     }
 
     const PluginSDK::InventoryItem* FindTarget(const PluginSDK::Inventory& inventory,
@@ -716,8 +1483,7 @@ private:
             reason = "Не удалось выбрать валюту.";
             return false;
         }
-        std::this_thread::sleep_for(75ms);
-        if (IsStoppedOrUnsafe(gameWindow, reason)) {
+        if (!WaitForDelay(gameWindow, 75ms, reason)) {
             reason = "Валюта выбрана, но применение прервано. Верните её в инвентарь вручную. " +
                 reason;
             return false;
@@ -733,13 +1499,17 @@ private:
     void RunCraftChain(std::vector<Slot> targets, CraftChain chain) {
         try {
             if (!ctx()->Game.HasHostAutomationFlag()) {
-                SetStatus("Нужен POEFixer desktop 365 или новее для проверки конкурирующей автоматизации.");
+                const std::string message = "Нужен POEFixer desktop 365 или новее для проверки конкурирующей автоматизации.";
+                SetStatus(message);
+                RecordHistory(message);
                 m_running.store(false);
                 return;
             }
             HWND gameWindow = ctx()->Game.GetGameWindow();
             if (!gameWindow || !IsWindow(gameWindow)) {
-                SetStatus("Не удалось найти окно игры.");
+                const std::string message = "Не удалось найти окно игры.";
+                SetStatus(message);
+                RecordHistory(message);
                 m_running.store(false);
                 return;
             }
@@ -747,6 +1517,7 @@ private:
             std::string stopReason;
             if (!WaitForGameForeground(gameWindow, stopReason)) {
                 SetStatus(stopReason);
+                RecordHistory(stopReason);
                 m_running.store(false);
                 return;
             }
@@ -754,8 +1525,9 @@ private:
             PluginSDK::InventorySnapshot initialInventory;
             const int initialWaitMs = std::max(chain.rerollTimeoutMs, 2000);
             if (!WaitForInventory(initialInventory, chain.inventoryId, 0,
-                                  initialWaitMs, false, stopReason)) {
+                                  initialWaitMs, false, gameWindow, stopReason)) {
                 SetStatus(stopReason);
+                RecordHistory(stopReason);
                 m_running.store(false);
                 return;
             }
@@ -793,7 +1565,8 @@ private:
 
                         PluginSDK::InventorySnapshot current;
                         if (!WaitForInventory(current, chain.inventoryId, 0,
-                                              chain.rerollTimeoutMs, false, stopReason)) {
+                                              chain.rerollTimeoutMs, false,
+                                              gameWindow, stopReason)) {
                             break;
                         }
                         const PluginSDK::InventoryItem* target =
@@ -822,12 +1595,15 @@ private:
                             break;
                         }
                         ++attempts;
-                        std::this_thread::sleep_for(
-                            std::chrono::milliseconds(1000 / chain.craftSpeed));
+                        if (!WaitForDelay(gameWindow,
+                                std::chrono::milliseconds(1000 / chain.craftSpeed), stopReason)) {
+                            break;
+                        }
 
                         PluginSDK::InventorySnapshot after;
                         if (!WaitForInventory(after, chain.inventoryId, previousStamp,
-                                              chain.rerollTimeoutMs, true, stopReason)) {
+                                              chain.rerollTimeoutMs, true,
+                                              gameWindow, stopReason)) {
                             break;
                         }
                         const int currencyCountAfter =
@@ -871,15 +1647,22 @@ private:
                 SetCursorPos(originalCursor.x, originalCursor.y);
             }
             if (stopReason.empty()) {
-                SetStatus("Цепочка завершена. Обработано предметов: " +
-                          std::to_string(processedTargets));
+                const std::string message = "Цепочка завершена. Обработано предметов: " +
+                    std::to_string(processedTargets);
+                SetStatus(message);
+                RecordHistory(message);
             } else {
                 SetStatus(stopReason);
+                RecordHistory(stopReason);
             }
         } catch (const std::exception& exception) {
-            SetStatus(std::string("Ошибка выполнения цепочки: ") + exception.what());
+            const std::string message = std::string("Ошибка выполнения цепочки: ") + exception.what();
+            SetStatus(message);
+            RecordHistory(message);
         } catch (...) {
-            SetStatus("Неизвестная ошибка выполнения цепочки.");
+            const std::string message = "Неизвестная ошибка выполнения цепочки.";
+            SetStatus(message);
+            RecordHistory(message);
         }
         m_running.store(false);
     }
@@ -888,22 +1671,45 @@ private:
     int m_inventoryId = kPlayerInventoryId;
     int m_slotX = 0;
     int m_slotY = 0;
+    int m_openHotkeyKey = 0;
+    int m_openHotkeyModifiers = kModifierControl | kModifierAlt;
+    std::atomic<int> m_stopHotkeyKey{ VK_ESCAPE };
+    std::atomic<int> m_stopHotkeyModifiers{ 0 };
+    bool m_hasStopHotkeySetting = false;
+    bool m_openHotkeyWasDown = false;
+    bool m_stopHotkeyWasDown = false;
     bool m_selectingArea = false;
     bool m_draggingArea = false;
+    bool m_craftWindowOpen = false;
+    bool m_craftWindowTargetValid = false;
+    Slot m_craftWindowTarget;
     ImVec2 m_areaStart{};
     ImVec2 m_areaEnd{};
     PluginSDK::Inventory m_selectionGrid;
     std::vector<Slot> m_selectedSlots;
+    std::vector<Slot> m_activeCraftTargets;
+    std::vector<SelectionTemplate> m_templates;
+    int m_selectedTemplate = -1;
+    std::array<char, 128> m_templateNameBuffer{};
+    std::array<char, 160> m_weightTypeBuffer{};
+    int m_weightItemLevel = 0;
+    std::map<std::string, std::vector<ModWeight>> m_modWeights;
+    int m_keyCaptureTarget = kKeyCaptureNone;
+    bool m_keyCaptureStarted = false;
+    int m_capturedHotkeyKey = 0;
+    int m_capturedHotkeyModifiers = 0;
+    std::chrono::steady_clock::time_point m_captureLastInput{};
     CraftConfigResult m_chainPreview;
     std::chrono::steady_clock::time_point m_lastSelectionScan{};
     std::chrono::steady_clock::time_point m_lastChainPreview{};
 
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_cancelRequested{ false };
-    std::atomic<int> m_emergencyStopKey{ VK_ESCAPE };
     std::thread m_worker;
     mutable std::mutex m_statusMutex;
+    mutable std::mutex m_historyMutex;
     std::string m_status;
+    std::vector<std::string> m_history;
 };
 
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() {
@@ -917,7 +1723,7 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) {
 POEFIXER_PLUGIN_INFO(
     "AutoCrafter_Chain",
     "AutoCrafter-Chain",
-    "1.0.0",
+    "1.1.0",
     "PoeFrixe AutoCraft",
     "Runs configured craft tabs on one item or a selected inventory group.")
 

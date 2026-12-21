@@ -1,7 +1,7 @@
 # AutoCrafter-Chain
 
-Плагин для POEFixer с двумя способами выбора целей: предмет по позиции инвентаря и группа предметов в выделенной области.
+Плагин POEFixer для цепочек крафта по одному предмету или выбранной группе.
 
-Исходники находятся в `Plugins/AutoCrafter_Chain`. Сборка описана в README плагина.
+Исходники находятся в `Plugins/AutoCrafter_Chain`. Интерфейс включает настройки, шаблоны, историю запусков и таблицу весов модификаторов. Подробнее — в README плагина.
 
-Готовый пакет публикуется в GitHub Releases как `AutoCrafter_Chain.zip`. Архив содержит `Plugins/AutoCrafter_Chain/AutoCrafter_Chain.dll` и устанавливается копированием папки `Plugins` в каталог POEFixer.
+Готовый пакет публикуется как `AutoCrafter_Chain.zip`. Архив содержит `Plugins/AutoCrafter_Chain/AutoCrafter_Chain.dll` и устанавливается копированием папки `Plugins` в каталог POEFixer.
